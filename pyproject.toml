@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=68.0", "setuptools-scm>=8.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hambench"
+version = "0.1.0"
+description = "HamBench: one-command end-to-end validation runner for HamNext"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+  # Fixed dependency direction (Part 3.4.2): hambench -> hamkit -> hamnet
+  "hamnet>=0.1,<0.2",
+  "hamkit>=0.1,<0.2",
+  "numpy",
+  "pyyaml",
+]
+
+[project.optional-dependencies]
+dev = [
+  "ruff>=0.9.6",
+  "mypy>=1.14.1",
+  "pytest>=8.3.4",
+  "pytest-cov>=6.0.0",
+]
+
+[project.scripts]
+hambench = "hambench.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hambench*"]
+
+# ── Ruff ──────────────────────────────────────────────
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["hambench", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+ignore = ["E203"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+# ── Mypy ──────────────────────────────────────────────
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = false
+ignore_missing_imports = true
+
+# ── Pytest ────────────────────────────────────────────
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --tb=short"
+filterwarnings = [
+  "error::DeprecationWarning",
+  "error::PendingDeprecationWarning",
+]
+
