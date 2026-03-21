@@ -265,6 +265,8 @@ def _run_postprocess_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Pa
             artifacts["dft_hamiltonian_comparison_json"] = str(Path(comparison["json_path"]).resolve())
             if comparison.get("heatmap_path") is not None:
                 artifacts["hamiltonian_heatmap_plot"] = str(Path(comparison["heatmap_path"]).resolve())
+            if comparison.get("scatter_path") is not None:
+                artifacts["hamiltonian_scatter_plot"] = str(Path(comparison["scatter_path"]).resolve())
             response.setdefault("metrics", {})["dft_hamiltonian"] = comparison["metrics"]
 
             dft_tasks = [

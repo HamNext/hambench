@@ -352,6 +352,7 @@ def _select_workflow_artifacts(artifacts: dict[str, Any]) -> list[tuple[str, str
         ("graph_data_npz", "graph_data"),
         ("prediction_hamiltonian", "prediction_hamiltonian"),
         ("hamiltonian_heatmap_plot", "hamiltonian_heatmap"),
+        ("hamiltonian_scatter_plot", "hamiltonian_scatter"),
         ("berry_heatmap_plot", "berry_heatmap"),
         ("hamkit_band", "band"),
         ("task_band", "band"),

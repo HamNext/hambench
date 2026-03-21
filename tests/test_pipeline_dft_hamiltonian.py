@@ -45,6 +45,7 @@ def test_compare_with_dft_hamiltonian_masks_basis_and_writes_artifacts(tmp_path:
     assert metrics["absolute_error_mae"] == 0.5
     assert metrics["relative_error_mean"] == 0.25
     assert Path(comparison["heatmap_path"]).exists()
+    assert Path(comparison["scatter_path"]).exists()
 
     with np.load(comparison["npz_path"], allow_pickle=False) as npz:
         valid_mask = np.asarray(npz["valid_mask"], dtype=bool)
@@ -127,6 +128,7 @@ def test_write_run_report_includes_dft_hamiltonian_section(tmp_path: Path) -> No
                     "dft_hamiltonian_comparison_json": "compare.json",
                     "dft_hamiltonian_comparison_npz": "compare.npz",
                     "hamiltonian_heatmap_plot": "hamiltonian_heatmaps.png",
+                    "hamiltonian_scatter_plot": "hamiltonian_scatter.png",
                     "dft_berry_comparison_json": "berry_compare.json",
                     "dft_berry_comparison_npz": "berry_compare.npz",
                     "berry_heatmap_plot": "berry_heatmaps.png",
@@ -162,6 +164,7 @@ def test_write_run_report_includes_dft_hamiltonian_section(tmp_path: Path) -> No
     assert "- dft_reference_compare: `compare.json`" in markdown
     assert "- dft_reference_compare_npz: `compare.npz`" in markdown
     assert "- hamiltonian_heatmap_plot: `hamiltonian_heatmaps.png`" in markdown
+    assert "- hamiltonian_scatter_plot: `hamiltonian_scatter.png`" in markdown
     assert "- berry_heatmap_plot: `berry_heatmaps.png`" in markdown
     assert "- dft_berry_compare: `berry_compare.json`" in markdown
     assert "- dft_berry_compare_npz: `berry_compare.npz`" in markdown

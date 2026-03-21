@@ -102,6 +102,7 @@ def test_stage_postprocess_job_emits_dft_comparison_outputs(tmp_path: Path, monk
     assert Path(artifacts["dft_hamiltonian_comparison_json"]).exists()
     assert Path(artifacts["dft_hamiltonian_comparison_npz"]).exists()
     assert Path(artifacts["hamiltonian_heatmap_plot"]).exists()
+    assert Path(artifacts["hamiltonian_scatter_plot"]).exists()
     assert Path(artifacts["hamkit_dft_report"]).exists()
     assert Path(artifacts["hamkit_dft_band"]).exists()
     assert Path(artifacts["band_comparison_plot"]).exists()

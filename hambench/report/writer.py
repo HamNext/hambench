@@ -158,6 +158,10 @@ def _to_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"- hamiltonian_heatmap_plot: `{case.get('artifacts', {}).get('hamiltonian_heatmap_plot', '')}`"
             )
+        if case.get("artifacts", {}).get("hamiltonian_scatter_plot"):
+            lines.append(
+                f"- hamiltonian_scatter_plot: `{case.get('artifacts', {}).get('hamiltonian_scatter_plot', '')}`"
+            )
         if case.get("artifacts", {}).get("berry_heatmap_plot"):
             lines.append(f"- berry_heatmap_plot: `{case.get('artifacts', {}).get('berry_heatmap_plot', '')}`")
         if case.get("artifacts", {}).get("hamkit_dft_band"):

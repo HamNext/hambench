@@ -380,9 +380,103 @@ out/
         graph/graph_data.npz
         openmx/
       infer/
+        graph/graph_data.npz
+        prediction/
+          prediction_hamiltonian.npy
+          hamiltonian_output.npz
       postprocess/
+        nn/
+          report.json
+        dft/
+          report.json
+        comparison/
+          hamiltonian/
+          band/
+          berry/
       status/SUCCESS.json
 ```
+
+说明：
+
+- submission 根目录固定会生成：
+  - `report.md`
+  - `report.json`
+- 每个 case 在 `prepare/graph/` 下会保留前处理生成的 `graph_data.npz`
+- 每个 case 在 `infer/prediction/` 下会保留：
+  - `prediction_hamiltonian.npy`
+  - `hamiltonian_output.npz`
+- 每个 case 在 `postprocess/nn/` 下会保留 HamKit 神经网络结果的 `report.json`
+- 如果做了 DFT 参考后处理，会在 `postprocess/dft/` 下生成 DFT 侧的 `report.json`
+
+### Predict Comparison Files
+
+当满足以下条件时，会额外生成 DFT 对比文件：
+
+- `openmx_scf_max_iter > 0`
+- `prepare` 产物里包含 DFT 参考哈密顿量
+
+当前实现会生成下列对比文件。
+
+#### Hamiltonian Comparison
+
+目录：
+
+```text
+cases/case_xx/postprocess/comparison/hamiltonian/
+```
+
+文件：
+
+- `dft_hamiltonian_reference.npy`
+- `dft_hamiltonian_comparison.json`
+- `dft_hamiltonian_comparison.npz`
+- `hamiltonian_heatmaps.png`
+- `hamiltonian_scatter.png`
+
+其中：
+
+- `hamiltonian_heatmaps.png`
+  - 是一个双 panel 热图
+  - 左图是 `DFT Hamiltonian`
+  - 右图是 `HamNext Hamiltonian`
+- `hamiltonian_scatter.png`
+  - 横轴是 `DFT Hamiltonian` 的矩阵元
+  - 纵轴是 `HamNext Hamiltonian` 的对应矩阵元
+  - 带一条 `y = x` 的虚线，用于直接看两者是否对齐
+
+#### Band Comparison
+
+当请求了 `band` 任务时，会生成：
+
+```text
+cases/case_xx/postprocess/comparison/band/band_comparison.pdf
+```
+
+这个文件是一个双 panel 能带对比图：
+
+- 左图是 `HamNext`
+- 右图是 `DFT`
+
+#### Berry Curvature Comparison
+
+当请求了 `berry` 任务时，会生成：
+
+```text
+cases/case_xx/postprocess/comparison/berry/
+  berry_curvature_comparison.json
+  berry_curvature_comparison.npz
+  berry_curvature_heatmaps.png
+```
+
+其中：
+
+- `berry_curvature_heatmaps.png`
+  - 是一个双 panel 热图
+  - 左图是 `DFT Berry Curvature`
+  - 右图是 `HamNext Berry Curvature`
+- 当前只支持 `mp` 模式比较
+- 对 3D 体系，比较的是 `kz = 0` 切片
+- 对比指标会写入 `berry_curvature_comparison.json`
 
 ### Train Output
 
@@ -409,5 +503,27 @@ out/
       best.hamnet.pt
       last.hamnet.pt
 ```
+
+说明：
+
+- submission 根目录固定会生成：
+  - `report.md`
+  - `report.json`
+- `training/dataset/`
+  - 保存聚合后的训练数据
+  - `graph_data.lmdb/` 是所有 case 的图数据 LMDB
+  - `split.npz` 是随机生成的 train/val 划分
+- `training/checkpoints/`
+  - 保存 Lightning checkpoint
+  - 通常包括：
+    - `epochXXX-val....ckpt`
+    - `last.ckpt`
+    - `model.hamnet.pt`
+- `training/artifacts/`
+  - 保存最终导出的 HamNet artifact
+  - `best.hamnet.pt`
+  - `last.hamnet.pt`
+- `fresh train` 与 `fine-tune` 都写到同一套训练输出结构里
+- `train` 模式不生成 `infer/postprocess/comparison` 这些预测阶段结果或对比图
 
 如果同名输出目录已存在，workflow 会先清理旧内容，再写入新结果。

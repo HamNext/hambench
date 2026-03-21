@@ -186,6 +186,7 @@ def _compare_with_dft_hamiltonian(
     npz_path = out_dir / "dft_hamiltonian_comparison.npz"
     json_path = out_dir / "dft_hamiltonian_comparison.json"
     heatmap_path = out_dir / "hamiltonian_heatmaps.png"
+    scatter_path = out_dir / "hamiltonian_scatter.png"
     np.savez(
         npz_path,
         dft_hamiltonian=dft_h.astype(np.float32),
@@ -214,6 +215,17 @@ def _compare_with_dft_hamiltonian(
         result["heatmap_error"] = str(exc)
     else:
         result["heatmap_path"] = heatmap_path
+    try:
+        _write_hamiltonian_scatter_plot(
+            dft_hamiltonian=dft_h,
+            predicted_hamiltonian=pred_h,
+            valid_mask=valid_mask,
+            out_path=scatter_path,
+        )
+    except Exception as exc:
+        result["scatter_error"] = str(exc)
+    else:
+        result["scatter_path"] = scatter_path
     return result
 
 
@@ -263,6 +275,69 @@ def _write_hamiltonian_heatmap_plot(
     axes[0].set_ylabel("Block row (atoms then edges)")
     colorbar = fig.colorbar(images[-1], ax=axes, shrink=0.92, pad=0.02)
     colorbar.set_label("Hamiltonian value")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+    return out_path
+
+
+def _write_hamiltonian_scatter_plot(
+    *,
+    dft_hamiltonian: np.ndarray,
+    predicted_hamiltonian: np.ndarray,
+    valid_mask: np.ndarray,
+    out_path: Path,
+) -> Path:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        from matplotlib import pyplot as plt
+    except Exception as exc:  # pragma: no cover - environment dependent
+        raise RuntimeError("matplotlib is required to generate Hamiltonian scatter plots") from exc
+
+    mask = np.asarray(valid_mask, dtype=bool)
+    dft = np.asarray(dft_hamiltonian, dtype=np.float64)
+    pred = np.asarray(predicted_hamiltonian, dtype=np.float64)
+    finite_mask = mask & np.isfinite(dft) & np.isfinite(pred)
+    if not np.any(finite_mask):
+        raise ValueError("Hamiltonian scatter plot requires at least one finite valid matrix element")
+
+    x = dft[finite_mask]
+    y = pred[finite_mask]
+    diag_min = float(min(np.min(x), np.min(y)))
+    diag_max = float(max(np.max(x), np.max(y)))
+    if diag_min == diag_max:
+        pad = max(1.0e-6, abs(diag_min) * 0.05 + 1.0e-6)
+        diag_min -= pad
+        diag_max += pad
+
+    fig, ax = plt.subplots(figsize=(6.5, 6.0), constrained_layout=True)
+    ax.scatter(
+        x,
+        y,
+        s=8,
+        alpha=0.35,
+        linewidths=0.0,
+        c="#1f77b4",
+        rasterized=True,
+    )
+    ax.plot(
+        [diag_min, diag_max],
+        [diag_min, diag_max],
+        linestyle="--",
+        color="black",
+        linewidth=1.0,
+        alpha=0.8,
+    )
+    ax.set_xlim(diag_min, diag_max)
+    ax.set_ylim(diag_min, diag_max)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlabel("DFT Hamiltonian matrix element")
+    ax.set_ylabel("HamNext Hamiltonian matrix element")
+    ax.set_title(f"Hamiltonian Scatter ({x.size} valid elements)")
+    ax.grid(True, linestyle=":", linewidth=0.6, alpha=0.4)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=200)
