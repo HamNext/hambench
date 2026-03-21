@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hambench"
+version = "0.1.0"
+description = "HamBench: one-click acceptance for HamNext"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "celery>=5.4",
+  "numpy>=1.23",
+  "redis>=5.0",
+  "requests>=2.31",
+  "torch>=2.5",
+  "pyyaml>=6.0",
+  "flask>=3.0",
+  "waitress>=3.0",
+]
+
+[project.optional-dependencies]
+structure = [
+  "pymatgen>=2023.0.0",
+  "ase>=3.22",
+]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.scripts]
+hambench = "hambench.cli:main"
+uni_hamgnn_to_hamnet = "hambench.vendor.uni_hamgnn_to_hamnet.converter:main"
+
+[tool.setuptools.packages.find]
+include = ["hambench*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --tb=short"

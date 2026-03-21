@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, Mapping
+
+
+HAMNET_ARTIFACT_SUFFIX = ".hamnet.pt"
+
+
+ALLOWED_SUBMIT_CONFIG_KEYS = frozenset(
+    {
+        "mode",
+        "structures",
+        "model",
+        "nao_max",
+        "out",
+        "openmx_scf_max_iter",
+        "openmx_ncpus",
+        "molecular_dynamics",
+    }
+)
+REQUIRED_SUBMIT_CONFIG_KEYS = ("mode", "structures", "out")
+ALLOWED_SUBMIT_REQUEST_KEYS = frozenset({"config", "upload_dir"})
+
+
+def infer_submission_kind(payload: dict[str, Any], *, command_container: str) -> str:
+    del command_container
+    validate_submit_payload(payload)
+    return "workflow"
+
+
+def select_submit_section(payload: dict[str, Any]) -> dict[str, Any]:
+    mapping = _as_mapping(payload, field="submit request")
+    config = mapping.get("config")
+    if config is not None:
+        return _as_mapping(config, field="submit config")
+    return mapping
+
+
+def validate_submit_payload(payload: Mapping[str, Any]) -> None:
+    mapping = _as_mapping(payload, field="submit request")
+    config = mapping.get("config")
+    if config is not None:
+        unknown = sorted(str(key) for key in mapping if key not in ALLOWED_SUBMIT_REQUEST_KEYS)
+        if unknown:
+            raise ValueError(f"unknown submit request key(s): {', '.join(unknown)}")
+        _validate_submit_config_keys(_as_mapping(config, field="submit config"))
+        return
+    _validate_submit_config_keys(mapping)
+
+
+def normalize_submit_config(
+    section: Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+    include_internal_fields: bool = True,
+) -> dict[str, Any]:
+    config = _as_mapping(section, field="submit config")
+    _validate_submit_config_keys(config)
+    mode = _normalize_mode(config.get("mode"))
+
+    normalized: dict[str, Any] = {
+        "mode": mode,
+        "structures": str(_resolve_path(config["structures"], base_dir=base_dir)),
+        "out": str(_resolve_path(config["out"], base_dir=base_dir)),
+        "molecular_dynamics": _coerce_bool(config.get("molecular_dynamics", False), field="molecular_dynamics"),
+    }
+
+    openmx_scf_max_iter: int | None = None
+    if config.get("openmx_scf_max_iter") not in (None, ""):
+        openmx_scf_max_iter = _coerce_int(
+            config["openmx_scf_max_iter"],
+            field="openmx_scf_max_iter",
+            minimum=0,
+        )
+        normalized["openmx_scf_max_iter"] = openmx_scf_max_iter
+    if config.get("openmx_ncpus") not in (None, ""):
+        normalized["openmx_ncpus"] = _coerce_int(
+            config["openmx_ncpus"],
+            field="openmx_ncpus",
+            minimum=1,
+        )
+
+    model_raw = config.get("model")
+    nao_max_raw = config.get("nao_max")
+    if mode == "predict":
+        if model_raw in (None, ""):
+            raise ValueError("predict mode requires model")
+        if nao_max_raw not in (None, ""):
+            raise ValueError("predict mode does not accept nao_max")
+        model_path = _resolve_path(model_raw, base_dir=base_dir)
+        _require_hamnet_artifact_path(model_path, field="model")
+        normalized["model"] = str(model_path)
+        return normalized
+
+    if model_raw not in (None, "") and nao_max_raw not in (None, ""):
+        raise ValueError("train mode accepts either model or nao_max, not both")
+    if model_raw in (None, "") and nao_max_raw in (None, ""):
+        raise ValueError("train mode requires either model or nao_max")
+    if openmx_scf_max_iter is None or openmx_scf_max_iter <= 0:
+        raise ValueError("train mode requires openmx_scf_max_iter > 0")
+
+    if model_raw not in (None, ""):
+        model_path = _resolve_path(model_raw, base_dir=base_dir)
+        _require_hamnet_artifact_path(model_path, field="model")
+        normalized["model"] = str(model_path)
+        if include_internal_fields:
+            normalized["train_init"] = "fine_tune"
+        return normalized
+
+    nao_max = _coerce_int(nao_max_raw, field="nao_max", minimum=1)
+    if nao_max not in {14, 19, 26}:
+        raise ValueError(f"nao_max must be one of 14, 19, 26 for OpenMX, got: {nao_max}")
+    normalized["nao_max"] = nao_max
+    if include_internal_fields:
+        normalized["openmx_nao_max"] = nao_max
+        normalized["train_init"] = "fresh"
+    return normalized
+
+
+def _validate_submit_config_keys(config: Mapping[str, Any]) -> None:
+    unknown = sorted(str(key) for key in config if key not in ALLOWED_SUBMIT_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"unknown config key(s): {', '.join(unknown)}")
+
+    missing = [key for key in REQUIRED_SUBMIT_CONFIG_KEYS if config.get(key) in (None, "")]
+    if missing:
+        raise ValueError(f"workflow config missing required key(s): {', '.join(missing)}")
+
+
+def _as_mapping(value: Any, *, field: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field} must be a mapping")
+    return dict(value)
+
+
+def _resolve_path(value: Any, *, base_dir: Path | None) -> Path:
+    raw = os.path.expandvars(os.path.expanduser(str(value)))
+    path = Path(raw)
+    if not path.is_absolute():
+        path = (base_dir or Path.cwd()) / path
+    return path.resolve()
+
+
+def _require_hamnet_artifact_path(path: Path, *, field: str) -> Path:
+    if not path.name.endswith(HAMNET_ARTIFACT_SUFFIX):
+        raise ValueError(f"{field} must end with '{HAMNET_ARTIFACT_SUFFIX}', got: {path}")
+    return path
+
+
+def _coerce_bool(value: Any, *, field: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"", "0", "false", "no", "off"}:
+            return False
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+    raise ValueError(f"invalid boolean value for {field}: {value!r}")
+
+
+def _coerce_int(value: Any, *, field: str, minimum: int) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid integer value for {field}: {value!r}")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = int(value.strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid integer value for {field}: {value!r}") from exc
+    else:
+        raise ValueError(f"invalid integer value for {field}: {value!r}")
+    if parsed < minimum:
+        raise ValueError(f"{field} must be >= {minimum}")
+    return parsed
+
+
+def _normalize_mode(value: Any) -> str:
+    if value in (None, ""):
+        raise ValueError("workflow config missing required key(s): mode")
+    normalized = str(value).strip().lower()
+    if normalized not in {"predict", "train"}:
+        raise ValueError(f"mode must be 'predict' or 'train', got: {value!r}")
+    return normalized

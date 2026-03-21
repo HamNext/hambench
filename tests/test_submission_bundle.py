@@ -1,0 +1,52 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from flask import Flask, jsonify, request
+
+from hambench.orchestrator.submission_bundle import extract_submit_request, prepare_submit_request
+
+
+def test_submit_bundle_uploads_and_rewrites_structures_path(tmp_path: Path) -> None:
+    structures = tmp_path / "Si"
+    structures.mkdir()
+    poscar = structures / "POSCAR"
+    poscar.write_text("Si\n", encoding="utf-8")
+
+    prepared = prepare_submit_request(
+        {
+            "structures": str(structures),
+            "model": str(tmp_path / "model.hamnet.pt"),
+            "out": str(tmp_path / "out"),
+        }
+    )
+    try:
+        metadata = json.loads(prepared.request_kwargs["data"]["metadata"])
+        bundle_file = prepared.request_kwargs["files"]["bundle"][1]
+        bundle_file.seek(0)
+
+        app = Flask(__name__)
+
+        @app.post("/v1/submit")
+        def submit():
+            payload = extract_submit_request(request, upload_root=tmp_path / "uploads")
+            return jsonify(payload)
+
+        client = app.test_client()
+        response = client.post(
+            "/v1/submit",
+            data={
+                "metadata": prepared.request_kwargs["data"]["metadata"],
+                "bundle": (bundle_file, "inputs.tar.gz"),
+            },
+        )
+        assert response.status_code == 200
+        payload = response.get_json()
+        assert metadata["uploads"][0]["key"] == "structures"
+        extracted_structures = Path(payload["config"]["structures"])
+        assert extracted_structures.exists()
+        assert extracted_structures.is_dir()
+        assert (extracted_structures / "POSCAR").read_text(encoding="utf-8") == "Si\n"
+    finally:
+        prepared.close()
