@@ -142,10 +142,6 @@ openmx_ncpus: 4
 molecular_dynamics: false
 ```
 
-仓库根目录当前示例文件：
-
-- [config.yaml](../config.yaml)
-
 ### Fine-Tune
 
 fine-tune 给已有 `.hamnet.pt` 模型，不再给 `nao_max`：
@@ -160,10 +156,6 @@ openmx_scf_max_iter: 100
 openmx_ncpus: 4
 molecular_dynamics: false
 ```
-
-仓库根目录当前示例文件：
-
-- [config_finetune.yaml](../config_finetune.yaml)
 
 ## Workflow Behavior
 
