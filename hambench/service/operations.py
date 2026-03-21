@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from .. import DEFAULT_HAMKIT_TASKS, DEFAULT_OPENMX_MODULE
-from ..hamnet_compat import get_hamnet_schema_version
+from ..integrations.hamnet import get_hamnet_schema_version
 from ..md import (
     DEFAULT_MD_ACTIVATE_COMMAND,
     DEFAULT_MD_LAMMPS_EXEC,

@@ -22,11 +22,15 @@ import redis
 from celery import Celery
 
 from .. import DEFAULT_HAMKIT_TASKS
-from ..hamnet_compat import get_hamnet_schema_version
+from ..cluster.partition import (
+    InsufficientSlurmResourcesError,
+    select_partition_for_resources,
+    update_slurm_partition_status_cache,
+)
+from ..integrations.hamnet import get_hamnet_schema_version
 from ..md import md_requested, normalize_md_keys
 from .config import OrchestratorConfig, load_orchestrator_config_from_env
 from .hot_infer import HotInferManager, _service_key, task_service_snapshot
-from .partition import InsufficientSlurmResourcesError, select_partition_for_resources, update_slurm_partition_status_cache
 from .resources import (
     INFER_CPUS_PER_TASK,
     infer_device,

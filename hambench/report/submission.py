@@ -14,7 +14,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from .. import DEFAULT_HAMKIT_TASKS
-from ..hamnet_compat import get_hamnet_schema_version
+from ..integrations.hamnet import get_hamnet_schema_version
 from ..runner.pipeline import (
     _aggregate_dft_berry_metrics,
     _aggregate_dft_hamiltonian_metrics,

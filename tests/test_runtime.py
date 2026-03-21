@@ -5,9 +5,9 @@ from pathlib import Path
 
 import yaml
 
+from hambench.cluster.slurm import QueuedSlurmJob
 from hambench.orchestrator.runtime import purge_runtime, start_runtime, stop_runtime
 from hambench.orchestrator.runtime_bundle import BackendBundle, BundleConfig
-from hambench.slurm import QueuedSlurmJob
 
 
 def test_runtime_start_submits_slurm_bundle(tmp_path: Path, monkeypatch) -> None:

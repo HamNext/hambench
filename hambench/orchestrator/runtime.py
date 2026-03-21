@@ -21,10 +21,10 @@ import requests
 import yaml
 
 from .. import DEFAULT_HAMKIT_TASKS, DEFAULT_OPENMX_MODULE
-from ..slurm import is_terminal_state, list_current_user_jobs, query_slurm_states, submit_sbatch
+from ..cluster.partition import CPU_PARTITION, detect_partition_groups
+from ..cluster.slurm import is_terminal_state, list_current_user_jobs, query_slurm_states, submit_sbatch
 from ..service.jobs import cancel_stage_jobs
 from .hot_infer import cancel_hot_infer_services
-from .partition import CPU_PARTITION, detect_partition_groups
 
 
 DEFAULT_BACKEND_HOST = os.environ.get("HAMBENCH_BACKEND_HOST", "0.0.0.0")

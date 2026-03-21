@@ -5,7 +5,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, request
 
-from hambench.orchestrator.submission_bundle import extract_submit_request, prepare_submit_request
+from hambench.api.submit_bundle import extract_submit_request, prepare_submit_request
 
 
 def test_submit_bundle_uploads_and_rewrites_structures_path(tmp_path: Path) -> None:

@@ -15,16 +15,16 @@ from typing import Any
 from celery.result import AsyncResult
 from flask import Flask, jsonify, request, url_for
 
-from ..md import format_temperature_label, md_requested, md_task_specs, sanitize_case_id
-from ..report.submission import ensure_submission_report
-from ..runner.prepare import discover_cases
-from ..submission_validation import (
+from ..api.submit_bundle import extract_submit_request
+from ..api.submit_schema import (
     infer_submission_kind,
     normalize_submit_config,
     select_submit_section,
 )
+from ..md import format_temperature_label, md_requested, md_task_specs, sanitize_case_id
+from ..report.submission import ensure_submission_report
+from ..runner.prepare import discover_cases
 from .config import load_orchestrator_config_from_env, set_active_config_path
-from .submission_bundle import extract_submit_request
 from .utils import find_free_port, write_server_info
 
 

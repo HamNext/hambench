@@ -19,8 +19,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..slurm import SlurmError, is_success_state, is_terminal_state, query_slurm_states, submit_sbatch
-from ..orchestrator.partition import select_partition_for_resources
+from ..cluster.partition import select_partition_for_resources
+from ..cluster.slurm import SlurmError, is_success_state, is_terminal_state, query_slurm_states, submit_sbatch
 from ..runner.prepare import dump_json
 
 logger = logging.getLogger(__name__)

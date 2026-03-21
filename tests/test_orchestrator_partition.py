@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from hambench.orchestrator.config import build_orchestrator_config
-from hambench.orchestrator.partition import (
+from hambench.cluster.partition import (
     GPU_PARTITION,
     CPU_PARTITION,
     InsufficientSlurmResourcesError,
@@ -158,7 +158,7 @@ def test_scan_slurm_partition_inventory_classifies_cpu_and_gpu(monkeypatch) -> N
             )
         raise AssertionError(command)
 
-    monkeypatch.setattr("hambench.orchestrator.partition.subprocess.run", fake_run)
+    monkeypatch.setattr("hambench.cluster.partition.subprocess.run", fake_run)
     data = scan_slurm_partition_inventory()
     assert data["chu"]["partition_type"] == CPU_PARTITION
     assert data["8-4090"]["partition_type"] == GPU_PARTITION
@@ -183,7 +183,7 @@ def test_update_slurm_partition_status_cache(monkeypatch) -> None:
             )
         raise AssertionError(command)
 
-    monkeypatch.setattr("hambench.orchestrator.partition.subprocess.run", fake_run)
+    monkeypatch.setattr("hambench.cluster.partition.subprocess.run", fake_run)
     data = update_slurm_partition_status_cache(client)
     assert data["chu"]["idle_cpus"] == 16
     assert data["4v100"]["idle_cpus"] == 12

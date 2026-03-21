@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from hambench.slurm import is_success_state, is_terminal_state, parse_sacct_output
+from hambench.cluster.slurm import is_success_state, is_terminal_state, parse_sacct_output
 
 
 def test_parse_sacct_output_prefers_terminal_state() -> None:

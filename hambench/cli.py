@@ -16,9 +16,9 @@ from typing import Any
 import requests
 import yaml
 
+from .api.submit_bundle import prepare_submit_request
+from .api.submit_schema import infer_submission_kind, normalize_submit_config
 from .orchestrator.runtime import load_server_url, purge_runtime, start_runtime
-from .orchestrator.submission_bundle import prepare_submit_request
-from .submission_validation import infer_submission_kind, normalize_submit_config
 
 
 PUBLIC_COMMANDS = ("start", "stop", "resume", "submit", "status", "purge")

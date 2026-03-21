@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from hambench.hamnet_compat import get_hamnet_schema_version
+from hambench.integrations.hamnet import get_hamnet_schema_version
 from hambench.orchestrator.server import SUBMISSION_HASH, _submission_status
 
 

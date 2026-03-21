@@ -16,8 +16,8 @@ from typing import Any
 
 import requests
 
-from .partition import select_partition_for_resources
-from ..slurm import SlurmError, is_terminal_state, query_slurm_states, submit_sbatch
+from ..cluster.partition import select_partition_for_resources
+from ..cluster.slurm import SlurmError, is_terminal_state, query_slurm_states, submit_sbatch
 
 
 logger = logging.getLogger(__name__)

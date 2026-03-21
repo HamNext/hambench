@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from ..hamnet_compat import write_pair_prediction_files
+from ..integrations.hamnet import write_pair_prediction_files
 
 INT_FIELDS = {"z", "edge_index", "cell_shift", "inv_edge_idx", "batch"}
 HAMNET_ARTIFACT_SUFFIX = ".hamnet.pt"

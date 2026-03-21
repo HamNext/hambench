@@ -9,7 +9,7 @@ from hambench.cli import _infer_submit_command
 from hambench.cli import _prepare_submit_payload
 from hambench.cli import _select_workflow_artifacts
 from hambench.cli import main
-from hambench.submission_validation import normalize_submit_config
+from hambench.api.submit_schema import normalize_submit_config
 
 
 class _FakeResponse:

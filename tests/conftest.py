@@ -125,7 +125,7 @@ def hamnet_demo_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, P
 @pytest.fixture
 def mock_openmx_prepare(hamnet_demo_fixture: dict[str, Path]):
     from hambench.runner.prepare import CaseInput, PreparedCase
-    from hambench.hamnet_compat import get_hamnet_schema_version
+    from hambench.integrations.hamnet import get_hamnet_schema_version
 
     demo_input = torch.load(hamnet_demo_fixture["input_pt"], map_location="cpu", weights_only=False)
     raw_graph = {key: np.asarray(value) for key, value in demo_input.items()}

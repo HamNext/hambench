@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 
 from .. import DEFAULT_OPENMX_MODULE
-from ..hamnet_compat import get_hamnet_schema_version, validate_graph_data_mapping
+from ..integrations.hamnet import get_hamnet_schema_version, validate_graph_data_mapping
 
 ANGSTROM_TO_BOHR = 1.8897259886
 
