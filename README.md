@@ -1,44 +1,56 @@
 # HamBench
 
-HamBench 是 HamNext 的统一编排入口。当前版本支持的对外工作流如下：
+HamBench 是 HamNext 的统一编排入口。当前公开能力只保留两类提交：
 
-- 用户提交结构文件或结构目录
-- HamBench 在 Slurm 上统一调度 `md -> prepare(OpenMX) -> infer(hamnet hot-infer) -> postprocess(hamkit)`
-- 用户通过提交 `id` 或单个 `workflow id` 查询状态、停止、恢复
+- `predict`
+- `train`
+
+两类提交都必须从结构输入开始，统一走 OpenMX 前处理；不再支持用户直接提交现成 `graph_data.npz` 走公开旁路。
 
 ## Public CLI
 
-6 个公共命令：
+公共 CLI 仍然是 6 个子命令；其中 `status` 有 3 种常用用法：
 
 ```bash
 python -m hambench start
 python -m hambench submit --config /abs/path/to/config.yaml
-python -m hambench status --id <id>
-python -m hambench stop --id <id>
-python -m hambench resume --id <id>
+python -m hambench status
+python -m hambench status --sub_id <submission_id>
+python -m hambench status --job_id <job_id>
+python -m hambench stop --id <submission_or_job_id>
+python -m hambench resume --id <submission_or_job_id>
 python -m hambench purge
 ```
+
+说明：
 
 - `start`
   - 提交一个 `hambench_backend` Slurm 作业
   - backend 运行在 CPU 计算节点上，节点内拉起 Redis + Celery + HTTP service
-  - `start` 会先自动执行一次运行时清理，再重新启动服务
+  - `start` 会先自动清理旧的运行时目录，再重新启动服务
 - `submit --config`
   - 读取 YAML/JSON 配置
-  - 将相对路径解析为绝对路径
+  - 将相对路径按配置文件所在目录解析为绝对路径
   - 上传结构输入并创建一个统一提交
-- `status --id`
-  - 查询提交状态
-  - `id` 可以是 `submission id`，也可以是单个 `workflow id`
+- `status`
+  - 不带参数时，列出当前所有仍在运行中的 submission
+- `status --sub_id`
+  - 查询一个 submission 的聚合状态
+- `status --job_id`
+  - 查询一个单独 case workflow 的状态
 - `stop --id`
-  - 中断一个提交或单个 workflow
-  - 已运行阶段会被标记为 `interrupted`，运行失败则会标记为 `failed`
+  - 中断一个 submission 或单个 job
 - `resume --id`
-  - 从中断点恢复一个提交或单个 workflow
+  - 恢复一个被中断的 submission 或单个 job
 - `purge`
   - 取消 backend、stage jobs、hot-infer 服务
   - 删除 `.hambench_runtime/`
   - 不删除 `results/`
+
+注意：
+
+- `status --id` 已删除，不保留兼容别名
+- `submit --config` 读取的文件必须是“顶层就是提交配置”的 YAML/JSON，不能再包一层 `config:`
 
 ## Public HTTP API
 
@@ -46,56 +58,171 @@ python -m hambench purge
 
 - `GET /ready`
 - `POST /v1/submit`
+- `GET /v1/status`
 - `GET /v1/status/<id>`
 - `POST /v1/control/stop/<id>`
 - `POST /v1/control/resume/<id>`
 
-## Submit Config
+语义：
 
-提交配置接受下面 6 个 key：
+- `GET /ready`
+  - backend 存活与就绪检查
+- `GET /v1/status`
+  - 列出仍在运行中的 submission
+- `GET /v1/status/<id>`
+  - `<id>` 可以是 submission id，也可以是单个 job id
+
+## Public Submit Schema
+
+公开提交配置只接受下面 8 个 key，其他 key 一律报错：
 
 ```yaml
+mode: predict_or_train
 structures: /abs/path/to/POSCAR_or_structure_dir
 model: /abs/path/to/model.hamnet.pt
+nao_max: 14
 out: /abs/path/to/results_dir
 openmx_scf_max_iter: 100
-openmx_ncpus: 8
-molecular_dynamics: true
+openmx_ncpus: 4
+molecular_dynamics: false
 ```
 
 其中：
 
 - 必填：
+  - `mode`
   - `structures`
-  - `model`
   - `out`
+- 互斥条件：
+  - `predict` 模式必须给 `model`
+  - `predict` 模式不能给 `nao_max`
+  - `train` 模式必须在 `model` 和 `nao_max` 中二选一
 - 选填：
   - `openmx_scf_max_iter`
   - `openmx_ncpus`
   - `molecular_dynamics`
 
-约束如下：
+额外约束：
 
-- `structures` 指向结构文件，或包含结构文件的目录
-- HamBench 前处理走 `结构 -> OpenMX` 路径
-- `submit --config` 读取的文件是顶层 `config.yaml`；
+- `mode` 只能是 `predict` 或 `train`
+- `structures` 指向单个结构文件，或包含多个结构 case 的目录
+- `model` 必须是 `.hamnet.pt`
+- `train` 模式下：
+  - `nao_max` 只支持 `14`、`19`、`26`
+  - `openmx_scf_max_iter` 必须大于 `0`
+- 所有公开提交都从结构开始，不接受用户直接提交 `graph_data.npz`
+
+## Config Examples
+
+### Predict
+
+```yaml
+mode: predict
+structures: ./examples/Si
+model: ./path/to/model.hamnet.pt
+out: ./results/Si_predict
+
+openmx_scf_max_iter: 100
+openmx_ncpus: 4
+molecular_dynamics: false
+```
+
+### Fresh Train
+
+fresh train 不给模型，而是显式给 `nao_max`：
+
+```yaml
+mode: train
+structures: ./examples/Si_perturbed_10
+nao_max: 14
+out: ./results/Si_fresh_train_10
+
+openmx_scf_max_iter: 100
+openmx_ncpus: 4
+molecular_dynamics: false
+```
+
+仓库根目录当前示例文件：
+
+- [config.yaml](../config.yaml)
+
+### Fine-Tune
+
+fine-tune 给已有 `.hamnet.pt` 模型，不再给 `nao_max`：
+
+```yaml
+mode: train
+structures: ./examples/Si_perturbed_10_finetune
+model: ./results/Si_fresh_train_10/training/artifacts/best.hamnet.pt
+out: ./results/Si_finetune_10
+
+openmx_scf_max_iter: 100
+openmx_ncpus: 4
+molecular_dynamics: false
+```
+
+仓库根目录当前示例文件：
+
+- [config_finetune.yaml](../config_finetune.yaml)
 
 ## Workflow Behavior
 
-### Single structure
+### Predict
+
+`predict` 模式的统一路径是：
+
+```text
+structure
+  -> (optional) md
+  -> prepare(OpenMX)
+  -> infer(hamnet hot-infer or stage infer)
+  -> postprocess(hamkit)
+```
+
+说明：
+
+- HamBench 对外只接受结构输入
+- `prepare` 必须生成 `graph_data.npz`
+- `infer` 的模型输入来自 `prepare` 产物
+- `postprocess` 使用统一编排产物，不再保留旧的公开旁路
+
+### Train
+
+`train` 模式的统一路径是：
+
+```text
+structure(s)
+  -> fan-out prepare(OpenMX) for each case
+  -> fan-in aggregate graph_data to one LMDB
+  -> submission-level hamnet training
+```
+
+说明：
+
+- 每个 case workflow 只跑到 `prepare`
+- 所有 case 的 `graph_data.npz` 会聚合成一个 LMDB
+- 然后启动一次 submission 级训练作业
+- `fresh train`
+  - 使用 `nao_max` 创建新模型
+- `fine-tune`
+  - 从给定 `.hamnet.pt` artifact 继续训练
+- 当前只支持：
+  - 非 SOC
+  - 单节点单 GPU 训练
+- 只要任一 case 的 `prepare` 失败，整个 train submission 立即失败，不会继续训练
+
+## Single Structure vs Structure Directory
 
 如果 `structures` 指向单个结构文件：
 
 - `molecular_dynamics: false`
-  - 直接进入 `prepare -> infer -> postprocess`
+  - 直接进入统一主流程
 - `molecular_dynamics: true`
-  - 先做 MD 扩展，再把每个温度点作为一个独立 workflow 提交
-
-### Structure directory
+  - 先做 MD 扩展，再把每个温度点作为一个独立 case workflow 提交
 
 如果 `structures` 是目录：
 
-- 目录内每个结构文件会展开成一个独立 workflow
+- 目录内每个子目录 case，或直接放在目录下的结构文件，都会展开成独立 case workflow
 - 即使 `molecular_dynamics: true`，也不会再做 MD 扩展
 
 ## Molecular Dynamics Defaults
@@ -107,17 +234,30 @@ molecular_dynamics: true
 - 步数：`500`
 - seed base：`12345`
 
-MD 只在“**恰好提交 1 个结构**”时生效；否则自动跳过。
+MD 只在“恰好提交 1 个结构”时生效；否则自动跳过。
 
-输出目录会按温度展开，例如：
+## Scheduling Model
 
-```text
-results/
-  POSCAR_250K/
-  POSCAR_251K/
-  ...
-  POSCAR_349K/
-```
+当前调度模型：
+
+- backend 固定运行在 Slurm CPU 节点
+- MD / prepare / postprocess 走 CPU 分区
+- predict 的 infer 优先走 GPU hot-infer
+- train 的 submission-level 训练走 GPU stage job
+- 分区选择由服务端自动探测，不对外暴露配置入口
+
+当前默认资源：
+
+- `md`
+  - `1 task x 4 CPU`
+- `prepare`
+  - `openmx_ncpus task x 1 CPU`
+- `infer`
+  - `1 task x (1 GPU + 1 CPU)`
+- `train`
+  - `1 task x (1 GPU + 4 CPU)`
+- `postprocess`
+  - `1 task x 1 CPU`
 
 ## Runtime Layout
 
@@ -129,84 +269,153 @@ HamNext/.hambench_runtime/
 
 常见内容：
 
-- `config.yaml`：自动生成的 backend 内部配置
-- `backend/server_info.json`：当前 backend 地址
-- `backend/backend_state.json`：backend bundle 状态
-- `state/workflow_state/`：workflow 快照
-- `state/stage_state/jobs/`：stage job 快照
-- `state/hot_infer/`：hot-infer 服务状态
-- `log/`：backend / bundle 日志
-- `redis/`：Redis 数据目录
+- `config.yaml`
+  - 自动生成的 backend 内部配置
+- `backend/server_info.json`
+  - 当前 backend 地址
+- `backend/backend_state.json`
+  - backend bundle 状态
+- `state/submissions/`
+  - submission 快照
+- `state/workflow_state/`
+  - workflow 快照
+- `state/stage_state/jobs/`
+  - stage job 快照
+- `state/hot_infer/`
+  - hot-infer 服务状态
+- `log/`
+  - backend / bundle 日志
+- `redis/`
+  - Redis 数据目录
 
-`start` 开启一个新服务时会清空旧的 `.hambench_runtime/`，但不会删掉 `results/`。
-
-## Scheduling Model
-
-当前调度模型是：
-
-- backend 固定运行在 Slurm CPU 节点
-- MD / prepare / postprocess 走 CPU 分区
-- infer 走 GPU 热启动服务
-- 分区选择由服务端自动探测，不对外暴露配置入口
-
-当前阶段资源默认值：
-
-- `md`: `1 task x 4 CPU`
-- `prepare`: `openmx_ncpus task x 1 CPU`
-- `infer`: `1 task x (1 GPU + 1 CPU)`
-- `postprocess`: `4 task x 1 CPU`
+`start` 开启新服务时会清空旧的 `.hambench_runtime/`，但不会删掉 `results/`。
 
 ## Execution Assumptions
 
-当前代码的实际执行假设如下：
+当前代码的实际执行假设：
 
 - `python -m hambench ...` 使用的当前 Python 解释器，会被 backend、stage jobs、hot-infer 继续复用
 - MD 阶段默认调用：
   - 外部 LAMMPS 二进制：`/data/home/hzshi/build-lammps-mace-kk/lmp`
   - 并先执行：`source /ssd/app/anaconda3/bin/activate deepmd`
-- 后处理是通过 backend 当前 Python 解释器直接导入 `hamkit` 执行
+- 后处理通过 backend 当前 Python 解释器直接导入 `hamkit` 执行
 
 因此，启动 HamBench 时应确保当前 Python 环境已经具备：
 
 - `hambench`
 - `hamnet`
 - `hamkit`
-- `pyatb` 相关编译文件
+- OpenMX 前处理所需依赖
 
 ## Status Semantics
 
-`status --id <submission_id>` 返回聚合后的提交视图，包含：
+### `status`
 
-- `cases`
-- `summary`
-- 每个 workflow 的当前 `queue`
-- 阶段结果与工件路径
+```bash
+python -m hambench status
+```
 
-单个 workflow 常见状态包括：
+返回当前仍在运行中的 submission 列表。
+
+### `status --sub_id`
+
+```bash
+python -m hambench status --sub_id <submission_id>
+```
+
+返回 submission 聚合视图，典型字段包括：
+
+- `Mode`
+- `State`
+- `Progress`
+- `Out`
+- `Train Init`
+- `Best Model`
+- `Last Model`
+- 每个 case 的 `CASE_ID / JOB_ID / STATE / STAGE / NOTE`
+
+### `status --job_id`
+
+```bash
+python -m hambench status --job_id <job_id>
+```
+
+返回单个 case workflow 视图，典型字段包括：
+
+- `Job`
+- `State`
+- `Stage`
+- `Message`
+- `Structure`
+- `Workdir`
+- `Artifacts`
+
+常见 workflow 状态：
 
 - `submitted_to_md`
-- `md_completed`
 - `submitted_to_prepare`
-- `prepare_completed`
 - `submitted_to_infer`
-- `infer_completed`
 - `submitted_to_postprocess`
 - `completed`
 - `failed`
 - `interrupted`
 
-## Results
+对于 `train` submission：
 
-每个 case 的结果目录通常包含：
+- case workflow 成功后，通常会显示：
+  - `prepare completed; waiting for submission-level train`
+- 训练阶段状态在 submission 级显示：
+  - `waiting_for_prepare`
+  - `submitted_to_train`
+  - `training`
+  - `completed`
+  - `failed`
+  - `interrupted`
 
-- `md/`
-- `openmx/`
-- `graph_data/`
-- `prediction_hamiltonian.npy`
-- `hamiltonian_output.npz`
-- `physics/`
-- `physics_dft/`
-- `comparison/`
-- `SUCCESS.json` 或 `FAILURE.json`
+## Results Layout
+
+### Predict Output
+
+典型输出目录：
+
+```text
+out/
+  report.md
+  report.json
+  cases/
+    case_xx/
+      prepare/
+        graph/graph_data.npz
+        openmx/
+      infer/
+      postprocess/
+      status/SUCCESS.json
+```
+
+### Train Output
+
+典型输出目录：
+
+```text
+out/
+  report.md
+  report.json
+  cases/
+    case_xx/
+      prepare/
+        graph/graph_data.npz
+        openmx/
+      status/SUCCESS.json
+  training/
+    dataset/
+      graph_data.lmdb/
+      split.npz
+    checkpoints/
+      epochXXX-val....ckpt
+      last.ckpt
+    artifacts/
+      best.hamnet.pt
+      last.hamnet.pt
+```
 
 如果同名输出目录已存在，workflow 会先清理旧内容，再写入新结果。
