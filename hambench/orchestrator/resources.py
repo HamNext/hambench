@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+"""Centralized stage-to-resource mapping for orchestrated execution.
+
+These helpers convert workflow parameters into the compact Slurm requests used
+by stage job dispatch. Keeping this policy in one place avoids drift between
+prepare, infer, train and postprocess scheduling code.
+"""
+
 from typing import Any
 
 INFER_GPU_COUNT = 1
@@ -14,6 +21,7 @@ def stage_slurm_options(
     ncpus_hint: int,
     default_slurm: dict[str, Any],
 ) -> dict[str, Any]:
+    """Build the normalized Slurm option bundle for one pipeline stage."""
     return {
         "partition": stage_partition(workflow_params, stage=stage),
         "ntasks": int(stage_slurm_ntasks(workflow_params, stage=stage, ncpus_hint=ncpus_hint, default_slurm=default_slurm)),
@@ -26,11 +34,17 @@ def stage_slurm_options(
 
 
 def stage_partition(workflow_params: dict[str, Any], *, stage: str) -> str:
+    """Return the logical partition selector for a stage.
+
+    Hambench currently keeps this simple and lets the partition module choose a
+    concrete Slurm partition from the cached inventory.
+    """
     del workflow_params, stage
     return "auto"
 
 
 def stage_slurm_module(workflow_params: dict[str, Any], *, stage: str, default_slurm: dict[str, Any]) -> str | None:
+    """Resolve the environment module command for a stage, if any."""
     value = first_set(
         workflow_params.get(f"{stage}_module"),
         workflow_params.get(f"{stage}_slurm_module"),
@@ -44,6 +58,7 @@ def stage_slurm_module(workflow_params: dict[str, Any], *, stage: str, default_s
 
 
 def stage_requested_gpus(workflow_params: dict[str, Any], *, stage: str) -> int:
+    """Return the requested GPU count for a given stage."""
     if stage in {"infer", "train"}:
         return INFER_GPU_COUNT
     else:
@@ -62,6 +77,7 @@ def stage_slurm_ntasks(
     ncpus_hint: int,
     default_slurm: dict[str, Any],
 ) -> int:
+    """Resolve the Slurm ``--ntasks`` value for a stage."""
     if stage == "md":
         value = first_set(
             workflow_params.get("md_slurm_ntasks"),
@@ -111,6 +127,7 @@ def stage_slurm_cpus_per_task(
     ncpus_hint: int,
     default_slurm: dict[str, Any],
 ) -> int:
+    """Resolve the Slurm ``--cpus-per-task`` value for a stage."""
     if stage == "md":
         value = first_set(
             workflow_params.get("md_slurm_cpus_per_task"),
@@ -143,11 +160,13 @@ def stage_slurm_cpus_per_task(
 
 
 def infer_device(workflow_params: dict[str, Any]) -> str:
+    """Return the runtime device string chosen for inference."""
     del workflow_params
     return INFER_DEVICE
 
 
 def first_set(*values: Any) -> Any:
+    """Return the first non-empty candidate value."""
     for value in values:
         if value is None:
             continue

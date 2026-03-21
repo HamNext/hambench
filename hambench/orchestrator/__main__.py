@@ -1,3 +1,5 @@
+"""Entry point for running the HTTP orchestrator server directly."""
+
 from .server import main
 
 

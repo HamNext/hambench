@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+"""Thin compatibility helpers for importing and validating local HamNet artifacts.
+
+This module isolates the path bootstrapping and schema bridging required by the
+rest of Hambench, so workflow code does not have to know how HamNet is laid out
+inside the repository.
+"""
+
 import sys
 import warnings
 from functools import lru_cache
@@ -8,10 +15,12 @@ from typing import Any, Mapping
 
 
 def _project_root() -> Path:
+    """Return the repository root so sibling packages can be imported locally."""
     return Path(__file__).resolve().parents[2]
 
 
 def ensure_local_hamnet_on_path() -> None:
+    """Prepend local HamNet source roots to ``sys.path`` when they exist."""
     for candidate in (_project_root(), _project_root() / "hamnet"):
         if not candidate.exists():
             continue
@@ -22,6 +31,7 @@ def ensure_local_hamnet_on_path() -> None:
 
 @lru_cache(maxsize=1)
 def get_hamnet_schema_version() -> str:
+    """Read and cache the graph schema version exported by HamNet."""
     ensure_local_hamnet_on_path()
     from hamnet.schema import SCHEMA_VERSION
 
@@ -29,6 +39,11 @@ def get_hamnet_schema_version() -> str:
 
 
 def validate_graph_data_mapping(data: Mapping[str, Any]) -> Any:
+    """Validate a graph payload with HamNet's schema checker.
+
+    Hambench intentionally suppresses the known OpenMX support warning here
+    because the unified workflow deliberately relies on that data source.
+    """
     ensure_local_hamnet_on_path()
     from hamnet.schema import validate_graph_data
 
@@ -46,6 +61,7 @@ def write_pair_prediction_files(
     graph_data: Mapping[str, Any],
     output_dir: Path,
 ) -> tuple[Path, Path]:
+    """Write HamNet pair-format prediction artifacts and return absolute paths."""
     ensure_local_hamnet_on_path()
     from hamnet.io import write_prediction
 

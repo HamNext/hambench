@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Helpers for optional molecular-dynamics expansion before OpenMX prepare.
+
+Hambench uses this module to normalize MD-related config keys, derive a list of
+temperature jobs, and run the actual single-structure LAMMPS+MACE simulation.
+"""
+
 import os
 import shlex
 import subprocess
@@ -58,6 +64,7 @@ def _lookup(payload: Mapping[str, Any], *names: str, default: Any = _MISSING) ->
 
 
 def normalize_md_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy known MD aliases into their canonical key names."""
     out = dict(payload)
     for canonical, aliases in _MD_KEY_ALIASES.items():
         try:
@@ -69,6 +76,7 @@ def normalize_md_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def as_bool(value: Any) -> bool:
+    """Coerce common truthy/falsy representations into ``bool``."""
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
@@ -79,11 +87,13 @@ def as_bool(value: Any) -> bool:
 
 
 def md_requested(payload: Mapping[str, Any]) -> bool:
+    """Return whether MD expansion is enabled for a submission/workflow."""
     normalized = normalize_md_keys(payload)
     return as_bool(_lookup(normalized, "molecular_dynamics", default=False))
 
 
 def md_temperature_values(payload: Mapping[str, Any]) -> list[float]:
+    """Return the normalized list of MD temperatures to run."""
     normalized = normalize_md_keys(payload)
     raw = _lookup(normalized, "md_temperature_values", default=None)
     if raw in (None, "", []):
@@ -97,6 +107,7 @@ def md_temperature_values(payload: Mapping[str, Any]) -> list[float]:
 
 
 def md_task_specs(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Expand MD config into one concrete task spec per temperature."""
     normalized = normalize_md_keys(payload)
     temperatures = md_temperature_values(normalized)
     seed_base = int(_lookup(normalized, "md_seed_base", default=DEFAULT_MD_SEED_BASE))
@@ -114,6 +125,7 @@ def md_task_specs(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def format_temperature_label(temperature: float) -> str:
+    """Format one temperature as a stable directory-friendly label."""
     rounded = float(temperature)
     if abs(rounded - round(rounded)) < 1.0e-9:
         return f"{int(round(rounded)):03d}K"
@@ -122,12 +134,15 @@ def format_temperature_label(temperature: float) -> str:
 
 
 def sanitize_case_id(name: str) -> str:
+    """Make a case identifier safe to use in filenames and directories."""
     clean = "".join(ch if (ch.isalnum() or ch in {"-", "_"}) else "_" for ch in str(name).strip())
     return clean or "case"
 
 
 @dataclass(frozen=True)
 class MDConfig:
+    """Normalized runtime parameters for one MD simulation job."""
+
     temperature: float
     temperature_index: int
     seed: int
@@ -162,6 +177,7 @@ def _coerce_numeric(value: Any, *, field: str) -> float:
 
 @lru_cache(maxsize=8)
 def _load_potential_metadata(model_path: str, pythonpath: str | None) -> dict[str, float]:
+    """Inspect the MACE potential to derive cutoffs needed by the LAMMPS input."""
     import torch
 
     added_paths: list[str] = []
@@ -222,6 +238,11 @@ def run_md_simulation(
     output_dir: Path,
     config: MDConfig,
 ) -> dict[str, Any]:
+    """Run one MD simulation and return the generated-structure metadata.
+
+    The returned structure is the only artifact fed back into the unified
+    workflow; the rest of the files mainly exist for debugging failed jobs.
+    """
     from ase import Atoms  # type: ignore[import-not-found]
     from ase.data import atomic_numbers  # type: ignore[import-not-found]
     from ase.io.lammpsdata import read_lammps_data, write_lammps_data  # type: ignore[import-not-found]

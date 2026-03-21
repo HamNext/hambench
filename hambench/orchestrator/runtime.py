@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+"""Runtime bootstrap helpers for starting and stopping the Hambench backend.
+
+The CLI talks to this module when it needs a local backend bundle: a Redis
+server, Celery worker/beat process, and HTTP orchestrator launched as one Slurm
+job with runtime state persisted under ``.hambench_runtime``.
+"""
+
 import json
 import os
 import shutil
@@ -35,6 +42,8 @@ HAMBENCH_JOB_NAMES = {"hambench_backend"}
 
 @dataclass(frozen=True)
 class RuntimeLayout:
+    """Resolved filesystem layout and connection settings for the backend bundle."""
+
     project_root: Path
     package_root: Path
     runtime_dir: Path
@@ -58,10 +67,12 @@ class RuntimeLayout:
 
     @property
     def fallback_url(self) -> str:
+        """Return the URL to try when no server-info file is available yet."""
         return f"http://127.0.0.1:{self.port if self.port > 0 else 8010}"
 
 
 def build_runtime_layout() -> RuntimeLayout:
+    """Resolve runtime directories and transport settings from the environment."""
     package_root = Path(__file__).resolve().parents[2]
     project_root = package_root.parent
     runtime_dir = Path(os.environ.get("HAMBENCH_RUNTIME_DIR", project_root / ".hambench_runtime")).expanduser().resolve()
@@ -94,6 +105,7 @@ def build_runtime_layout() -> RuntimeLayout:
 
 
 def load_server_url() -> str:
+    """Load the orchestrator URL from runtime state or fall back to localhost."""
     layout = build_runtime_layout()
     if layout.server_info_path.exists():
         try:
@@ -108,6 +120,7 @@ def load_server_url() -> str:
 
 
 def start_runtime() -> dict[str, Any]:
+    """Start a fresh backend runtime bundle and wait for the API endpoint."""
     layout = build_runtime_layout()
     purge_runtime()
     _prepare_runtime_dirs(layout)
@@ -133,10 +146,12 @@ def start_runtime() -> dict[str, Any]:
 
 
 def stop_runtime() -> dict[str, Any]:
+    """Stop the currently tracked backend runtime bundle."""
     return _cancel_runtime_jobs(build_runtime_layout())
 
 
 def purge_runtime() -> dict[str, Any]:
+    """Stop the runtime bundle and remove all runtime state directories."""
     layout = build_runtime_layout()
     result = _cancel_runtime_jobs(layout)
     shutil.rmtree(layout.runtime_dir, ignore_errors=True)

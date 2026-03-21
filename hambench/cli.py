@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Public command-line client for the Hambench unified workflow service.
+
+The CLI is intentionally thin: it validates local config files, talks to the
+HTTP orchestrator API, and renders status payloads in a more readable format.
+"""
+
 import argparse
 import json
 import logging
@@ -19,6 +25,7 @@ PUBLIC_COMMANDS = ("start", "stop", "resume", "submit", "status", "purge")
 
 
 def main() -> int:
+    """Parse CLI arguments and dispatch one public Hambench command."""
     _configure_logging("INFO")
     parser = argparse.ArgumentParser(
         prog="hambench",
@@ -75,6 +82,7 @@ def main() -> int:
 
 
 def _submit_from_config(config_path: Path) -> int:
+    """Load a user config file, normalize it, and submit it to the backend."""
     config_path = config_path.expanduser().resolve()
     payload = _load_config_file(config_path)
     if "config" in payload:
@@ -108,6 +116,7 @@ def _submit_from_config(config_path: Path) -> int:
 
 
 def _query_status(*, submission_id: str | None, job_id: str | None) -> int:
+    """Query either the active submission list or one specific status object."""
     item_id = submission_id or job_id
     if item_id is None:
         response = requests.get(f"{load_server_url()}/v1/status", timeout=60.0)
@@ -124,6 +133,7 @@ def _query_status(*, submission_id: str | None, job_id: str | None) -> int:
 
 
 def _control_submission(item_id: str, *, action: str) -> int:
+    """Send a stop or resume request for one submission/workflow id."""
     if action not in {"stop", "resume"}:
         raise ValueError(f"unsupported control action: {action}")
     response = requests.post(f"{load_server_url()}/v1/control/{action}/{item_id}", timeout=60.0)
@@ -133,6 +143,7 @@ def _control_submission(item_id: str, *, action: str) -> int:
 
 
 def _prepare_submit_payload(section: dict[str, Any], *, base_dir: Path) -> dict[str, Any]:
+    """Normalize the local config into the exact payload accepted by the server."""
     return normalize_submit_config(section, base_dir=base_dir, include_internal_fields=False)
 
 
@@ -151,6 +162,7 @@ def _validate_status_kind(payload: dict[str, Any], *, expected_kind: str, item_i
 
 
 def _render_status_payload(payload: dict[str, Any]) -> str:
+    """Dispatch one status payload to the appropriate human-readable renderer."""
     kind = str(payload.get("kind", "")).strip().lower()
     if kind == "submission_list":
         return _render_submission_list(payload)
@@ -162,6 +174,7 @@ def _render_status_payload(payload: dict[str, Any]) -> str:
 
 
 def _render_submission_list(payload: dict[str, Any]) -> str:
+    """Render the active submission overview table shown by ``status``."""
     items = payload.get("items")
     if not isinstance(items, list):
         items = []
@@ -199,6 +212,7 @@ def _render_submission_list(payload: dict[str, Any]) -> str:
 
 
 def _render_submission_status(payload: dict[str, Any]) -> str:
+    """Render one submission with summary information plus per-case rows."""
     summary = _mapping(payload.get("summary"))
     config = _mapping(payload.get("config"))
     mode = str(config.get("mode") or "predict").strip().lower() or "predict"
@@ -302,6 +316,7 @@ def _submission_case_rows(payload: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def _render_workflow_status(payload: dict[str, Any]) -> str:
+    """Render one workflow/job status in a compact operator-friendly format."""
     details = _mapping(payload.get("details"))
     lines = [
         f"Job: {payload.get('id', '')}",
@@ -346,6 +361,7 @@ def _render_workflow_status(payload: dict[str, Any]) -> str:
 
 
 def _select_workflow_artifacts(artifacts: dict[str, Any]) -> list[tuple[str, str]]:
+    """Pick the small set of workflow artifacts worth showing in status output."""
     selected: list[tuple[str, str]] = []
     for key, label in (
         ("graph_data", "graph_data"),
@@ -454,6 +470,7 @@ def _submission_target(item: dict[str, Any]) -> str:
 
 
 def _format_table(rows: list[dict[str, str]]) -> str:
+    """Render a list of uniform dictionaries as a padded plain-text table."""
     if not rows:
         return ""
     columns = list(rows[0].keys())

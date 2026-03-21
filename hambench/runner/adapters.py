@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Adapters between Hambench and external runtime libraries.
+
+This module wraps HamNet model loading/inference and HamKit postprocessing so
+the rest of the codebase can speak in terms of plain dictionaries and paths.
+"""
+
 import itertools
 import logging
 import math
@@ -26,6 +32,8 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class LoadedModel:
+    """A loaded inference model together with its resolved runtime metadata."""
+
     kind: str
     model: Any
     nao_max: int
@@ -34,6 +42,8 @@ class LoadedModel:
 
 @dataclass
 class PredictionArtifacts:
+    """Files produced after Hambench serializes one HamNet inference result."""
+
     prediction_hamiltonian_path: Path
     graph_data_path: Path
     hamiltonian_output_npz_path: Path
@@ -43,6 +53,8 @@ class PredictionArtifacts:
 
 @dataclass
 class HamkitRunResult:
+    """Compact summary of one HamKit postprocess invocation."""
+
     outputs: dict[str, str]
     report_path: Path
     backend_used: str
@@ -57,6 +69,7 @@ def _vendor_root() -> Path:
 
 
 def ensure_local_deps_on_path() -> None:
+    """Expose local vendor, HamNet, and HamKit packages on ``sys.path``."""
     for candidate in (
         _vendor_root(),
         _project_root(),
@@ -71,6 +84,7 @@ def ensure_local_deps_on_path() -> None:
 
 
 def _ensure_mpi4py_or_stub() -> None:
+    """Provide a serial ``mpi4py`` stub when the real package is unavailable."""
     try:
         from mpi4py import MPI  # type: ignore  # noqa: F401
         return
@@ -118,6 +132,7 @@ def _ensure_mpi4py_or_stub() -> None:
 
 
 def load_hamnet_model(model_path: Path, device: str = "cpu") -> Any:
+    """Load a HamNet inference artifact on the requested device."""
     ensure_local_deps_on_path()
     from hamnet.api import load_model
 
@@ -125,6 +140,7 @@ def load_hamnet_model(model_path: Path, device: str = "cpu") -> Any:
 
 
 def inspect_hamnet_model_nao_max(model_path: Path) -> int:
+    """Read ``nao_max`` from a HamNet artifact without loading full weights."""
     ensure_local_deps_on_path()
     from hamnet.api import inspect_artifact
 
@@ -164,6 +180,7 @@ def inspect_model_nao_max(model_path: Path) -> int:
 
 
 def load_model_any(model_path: Path, device: str = "cpu") -> LoadedModel:
+    """Load the supported model artifact type used by Hambench."""
     model_path = _require_hamnet_artifact_path(model_path)
     normalized_device = _normalize_device_string(device)
     model = load_hamnet_model(model_path, device=normalized_device)
@@ -180,6 +197,7 @@ def run_hamnet_inference(
     inference_input: dict[str, Any],
     device: str | None = None,
 ) -> dict[str, np.ndarray]:
+    """Run HamNet prediction and convert tensor outputs back to NumPy arrays."""
     ensure_local_deps_on_path()
     from hamnet.api import predict_hamiltonian
 
@@ -208,6 +226,7 @@ def run_model_inference(
     inference_input: dict[str, Any],
     device: str,
 ) -> dict[str, np.ndarray]:
+    """Dispatch inference to the concrete model backend carried by ``LoadedModel``."""
     requested_device = _normalize_device_string(device, default=loaded.device)
     if requested_device != loaded.device:
         raise RuntimeError(
@@ -247,6 +266,7 @@ def save_prediction_artifacts(
     *,
     graph_data: dict[str, Any],
 ) -> PredictionArtifacts:
+    """Persist the prediction pair files and the raw Hamiltonian numpy output."""
     out_dir.mkdir(parents=True, exist_ok=True)
     prediction_dir = out_dir / "prediction"
     graph_dir = out_dir / "graph"
@@ -287,6 +307,7 @@ def run_hamkit_postprocess(
     tasks: list[str],
     model_id: str,
 ) -> HamkitRunResult:
+    """Run HamKit postprocessing on one predicted Hamiltonian artifact bundle."""
     ensure_local_deps_on_path()
     symbols = _import_hamkit_symbols()
     PostprocessConfig = symbols["PostprocessConfig"]

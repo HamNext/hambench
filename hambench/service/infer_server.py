@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Single-model hot inference HTTP server used by the orchestrator.
+
+This service keeps one HamNet model pinned to one GPU so repeated predict jobs
+avoid model-load overhead. The orchestrator decides when to create and reuse it.
+"""
+
 import argparse
 import json
 import logging
@@ -32,6 +38,8 @@ def _now() -> float:
 
 @dataclass
 class InferJobRecord:
+    """Serializable record for one predict request handled by the hot server."""
+
     job_id: str
     state: str
     created_at: float
@@ -68,6 +76,8 @@ class InferJobRecord:
 
 @dataclass
 class InferServerConfig:
+    """Runtime configuration for a hot inference server instance."""
+
     state_dir: Path
     server_info_path: Path
     bind_host: str = "0.0.0.0"
@@ -79,6 +89,8 @@ class InferServerConfig:
 
 
 class HotInferServer:
+    """In-process HTTP server that caches loaded HamNet models on one device."""
+
     def __init__(self, config: InferServerConfig) -> None:
         self.config = config
         self.config.device = _require_cuda_device(self.config.device, field="server device")

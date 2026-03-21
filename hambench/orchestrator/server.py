@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+"""HTTP API for submitting, monitoring, and controlling Hambench workflows."""
+
 import argparse
 import json
 import logging
@@ -32,6 +34,7 @@ SUBMISSION_HASH = "workflow_submissions"
 
 
 def create_orchestrator_app() -> Flask:
+    """Create the Flask application exposing the public Hambench API."""
     from . import tasks as task_mod
     _restore_submissions_from_disk(task_mod)
 
@@ -93,6 +96,7 @@ def create_orchestrator_app() -> Flask:
 
 
 def run_orchestrator_server() -> None:
+    """Start the public HTTP server and publish its discovery file."""
     cfg = load_orchestrator_config_from_env()
     port = int(cfg.port) if int(cfg.port) > 0 else find_free_port()
     advertise_host = cfg.advertise_host
@@ -119,6 +123,7 @@ def run_orchestrator_server() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for launching the orchestrator HTTP service."""
     parser = argparse.ArgumentParser(description="Run HamBench unified backend service")
     parser.add_argument("--config", default=None, help="backend config yaml/json")
     args = parser.parse_args(argv)
@@ -129,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _submit_workflows(task_mod: Any, section: dict[str, Any]) -> dict[str, Any]:
+    """Expand one public submit request into per-case workflow tasks."""
     data = normalize_submit_config(section)
     structures = Path(str(data["structures"])).expanduser().resolve()
     if not structures.exists():
@@ -267,6 +273,7 @@ def _expand_cases_for_md(cases: list[Any], data: dict[str, Any], *, md_meta: dic
         expanded.append({"case": expanded_case, "md_spec": dict(spec)})
     return expanded
 def _submission_status(task_mod: Any, submission_id: str) -> dict[str, Any] | None:
+    """Return the public-facing status payload for one submission id."""
     raw = task_mod.redis_client.hget(SUBMISSION_HASH, submission_id)
     if not raw:
         payload = _load_submission_from_disk(task_mod, submission_id)
@@ -370,6 +377,7 @@ def _workflow_status(task_mod: Any, task_id: str, *, allow_missing: bool) -> dic
 
 
 def _public_workflow_status(task_mod: Any, task_id: str, *, allow_missing: bool) -> dict[str, Any] | None:
+    """Return the sanitized public status view for one workflow id."""
     status = _workflow_status(task_mod, task_id, allow_missing=allow_missing)
     if status is None:
         return None
@@ -377,6 +385,7 @@ def _public_workflow_status(task_mod: Any, task_id: str, *, allow_missing: bool)
 
 
 def _public_workflow_status_payload(status: dict[str, Any]) -> dict[str, Any]:
+    """Project the internal workflow snapshot onto the stable public schema."""
     public_status = dict(status)
     details = status.get("details")
     if isinstance(details, dict):
@@ -469,6 +478,7 @@ def _workflow_public_state(status: dict[str, Any]) -> str:
 
 
 def _control_workflows(task_mod: Any, item_id: str, *, action: str) -> dict[str, Any] | None:
+    """Apply stop/resume to either one submission or one workflow id."""
     submission = _submission_payload(task_mod, item_id)
     train_control: dict[str, Any] = {}
     if submission is not None:
@@ -516,6 +526,7 @@ def _control_workflows(task_mod: Any, item_id: str, *, action: str) -> dict[str,
 
 
 def _active_submission_statuses(task_mod: Any) -> list[dict[str, Any]]:
+    """Return the compact list used by ``GET /v1/status`` and CLI ``status``."""
     items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for snapshot in _iter_submission_snapshots(task_mod):

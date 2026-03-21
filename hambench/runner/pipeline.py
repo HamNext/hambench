@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Shared workflow-side helpers for comparison metrics and report aggregation.
+
+This file contains the pure-Python utilities that sit between raw stage outputs
+and the final user-visible comparisons, plots, and report summaries.
+"""
+
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +29,8 @@ from .prepare import dump_json
 
 @dataclass
 class WorkflowConfig:
+    """Compact workflow configuration shared across runner-side helpers."""
+
     structures: Path
     model_path: Path
     out_dir: Path
@@ -60,12 +68,16 @@ class WorkflowConfig:
     slurm_gpus: int = 0
     slurm_cpus_per_task: int = 1
     slurm_max_concurrent: int = 10000
+
+
 def _resolve_openmx_ncpus(explicit: int | None) -> int:
+    """Normalize the configured OpenMX CPU count."""
     value = 4 if explicit is None else int(explicit)
     if value <= 0:
         raise ValueError(f"invalid openmx_ncpus: {explicit}")
     return value
 def _reset_output_dir(out_dir: Path, *, protected_paths: list[Path | None]) -> None:
+    """Delete an output directory while protecting known input paths."""
     out_dir = out_dir.resolve()
     if not out_dir.exists():
         return
@@ -99,6 +111,7 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
 
 
 def _should_compare_dft_hamiltonian(config: WorkflowConfig, raw_graph: dict[str, Any]) -> bool:
+    """Return whether DFT-vs-prediction Hamiltonian comparison is available."""
     if int(getattr(config, "openmx_scf_max_iter", 0) or 0) <= 0:
         return False
     return "hamiltonian" in raw_graph
@@ -112,6 +125,11 @@ def _compare_with_dft_hamiltonian(
     out_dir: Path,
     relative_floor: float = 1.0e-8,
 ) -> dict[str, Any]:
+    """Compare a predicted Hamiltonian against the DFT reference from prepare.
+
+    The comparison is basis-aware: invalid orbital-pair positions are masked out
+    before metrics and plots are generated.
+    """
     from hamkit.postprocess import basis
 
     dft_h = _as_float_array(raw_graph.get("hamiltonian"))
@@ -129,6 +147,8 @@ def _compare_with_dft_hamiltonian(
     if valid_mask.shape != dft_h.shape:
         raise ValueError(f"basis mask shape mismatch: {valid_mask.shape} vs {dft_h.shape}")
 
+    # Invalid orbital-pair positions stay as NaN so every downstream consumer can
+    # distinguish "masked out by basis alignment" from "real zero error".
     abs_error = np.full(dft_h.shape, np.nan, dtype=np.float32)
     rel_error = np.full(dft_h.shape, np.nan, dtype=np.float32)
     diff = np.abs(pred_h - dft_h).astype(np.float32, copy=False)
@@ -237,6 +257,7 @@ def _write_hamiltonian_heatmap_plot(
     atom_num: int,
     out_path: Path,
 ) -> Path:
+    """Write a two-panel heatmap comparing DFT and predicted Hamiltonians."""
     try:
         import matplotlib
 
@@ -289,6 +310,7 @@ def _write_hamiltonian_scatter_plot(
     valid_mask: np.ndarray,
     out_path: Path,
 ) -> Path:
+    """Write a scatter plot of DFT matrix elements against predicted ones."""
     try:
         import matplotlib
 
@@ -460,6 +482,7 @@ def _compare_with_dft_berry_curvature(
     slice_kz: float = 0.0,
     decimals: int = 8,
 ) -> dict[str, Any]:
+    """Compare Berry-curvature outputs on the shared ``kz = 0`` slice."""
     pred = _load_berry_mp_slice_payload(predicted_berry_dir, slice_kz=slice_kz, decimals=decimals)
     dft = _load_berry_mp_slice_payload(dft_berry_dir, slice_kz=slice_kz, decimals=decimals)
 
@@ -880,6 +903,7 @@ def _compute_band_comparison_limits(
 
 
 def _aggregate_p0_metrics(case_reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate simple sanity metrics across all reported cases."""
     p0_items = [c.get("metrics", {}).get("p0", {}) for c in case_reports]
     total = len(p0_items) if p0_items else 1
     overlap_ratio = float(
@@ -910,6 +934,7 @@ def _collect_report_warnings(case_reports: list[dict[str, Any]]) -> list[dict[st
 
 
 def _aggregate_dft_hamiltonian_metrics(case_reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate case-level DFT Hamiltonian comparison metrics into one summary."""
     items = [
         (
             c.get("metrics", {}).get("dft_hamiltonian", {}),
@@ -972,6 +997,7 @@ def _aggregate_dft_hamiltonian_metrics(case_reports: list[dict[str, Any]]) -> di
 
 
 def _aggregate_dft_berry_metrics(case_reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate case-level DFT Berry-curvature comparison metrics into one summary."""
     metrics_only = [
         c.get("metrics", {}).get("dft_berry", {})
         for c in case_reports

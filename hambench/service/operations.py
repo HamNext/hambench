@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Stage job implementations used by both Slurm workers and hot infer services.
+
+Each public stage entry point in this module is deliberately self-contained so a
+job can be serialized to disk, launched elsewhere, and reconstructed safely.
+"""
+
 import json
 import traceback
 from pathlib import Path
@@ -47,6 +53,7 @@ from ..runner.train import run_training_job
 
 
 def run_stage_job(spec: dict[str, Any]) -> dict[str, Any]:
+    """Execute one serialized stage-job specification and return its result."""
     job_type = str(spec.get("job_type") or "").strip().lower()
     if not job_type:
         raise ValueError("stage job spec missing job_type")
@@ -78,6 +85,7 @@ def run_stage_job(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_stage_job_from_paths(spec_path: Path, result_path: Path) -> int:
+    """Load a stage spec from disk, execute it, and write the result JSON."""
     spec_path = spec_path.resolve()
     result_path = result_path.resolve()
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
@@ -99,6 +107,7 @@ def run_stage_job_from_paths(spec_path: Path, result_path: Path) -> int:
 
 
 def _run_prepare_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Path) -> dict[str, Any]:
+    """Execute the prepare stage and summarize generated graph/OpenMX artifacts."""
     section = _normalize_mapping(payload.get("prepare") if isinstance(payload.get("prepare"), dict) else payload)
     case = _build_single_case(section, base_dir=base_dir)
     output_dir = _resolve_optional_path(section.get("output_dir"), base_dir=base_dir, default=job_dir / "artifacts")
@@ -154,6 +163,7 @@ def _run_prepare_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Path) 
 
 
 def _run_md_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Path) -> dict[str, Any]:
+    """Execute the optional MD stage for one structure."""
     section = normalize_md_keys(_normalize_mapping(payload.get("md") if isinstance(payload.get("md"), dict) else payload))
     structure_path = _resolve_required_path(
         section.get("structure_path"),
@@ -198,6 +208,7 @@ def _run_md_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Path) -> di
 
 
 def _run_postprocess_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Path) -> dict[str, Any]:
+    """Execute HamKit postprocessing and optional DFT comparison generation."""
     section = _normalize_mapping(payload.get("postprocess") if isinstance(payload.get("postprocess"), dict) else payload)
     prediction_hamiltonian_path = _resolve_required_path(
         section.get("prediction_hamiltonian_path"),
@@ -316,6 +327,7 @@ def _run_postprocess_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Pa
 
 
 def _run_train_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Path) -> dict[str, Any]:
+    """Execute HamNet training from prepared graph files."""
     section = _normalize_mapping(payload.get("train") if isinstance(payload.get("train"), dict) else payload)
     output_dir = _resolve_optional_path(section.get("output_dir"), base_dir=base_dir, default=job_dir / "artifacts")
     graph_paths = _resolve_path_list(section.get("graph_data_paths"), base_dir=base_dir, field="graph_data_paths")
@@ -344,6 +356,7 @@ def execute_infer_payload(
     job_dir: Path,
     loaded_model: LoadedModel | None = None,
 ) -> dict[str, Any]:
+    """Execute inference, optionally reusing a model already pinned in memory."""
     section = _normalize_mapping(payload.get("infer") if isinstance(payload.get("infer"), dict) else payload)
     model_path = _resolve_required_path(
         section.get("model"),

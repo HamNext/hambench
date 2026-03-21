@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Small Slurm command wrappers used by Hambench orchestration code.
+
+The orchestrator works with normalized job ids and states; this module hides the
+command-line details of ``sbatch``, ``sacct`` and ``squeue``.
+"""
+
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +22,8 @@ class SlurmError(RuntimeError):
 
 @dataclass(frozen=True)
 class QueuedSlurmJob:
+    """Lightweight snapshot of one currently visible Slurm job."""
+
     job_id: str
     name: str
     state: str
@@ -23,6 +31,7 @@ class QueuedSlurmJob:
 
 
 def submit_sbatch(script_path: Path) -> str:
+    """Submit an ``sbatch`` script and return its numeric job id."""
     script_path = script_path.resolve()
     if not script_path.exists():
         raise FileNotFoundError(f"sbatch script not found: {script_path}")
@@ -49,6 +58,7 @@ def submit_sbatch(script_path: Path) -> str:
 
 
 def query_slurm_states(job_ids: list[str]) -> dict[str, str]:
+    """Query normalized states for a list of Slurm job ids."""
     if not job_ids:
         return {}
     ids = ",".join(sorted(set(job_ids)))
@@ -73,6 +83,7 @@ def query_slurm_states(job_ids: list[str]) -> dict[str, str]:
 
 
 def wait_for_slurm_jobs(job_ids: list[str]) -> dict[str, str]:
+    """Block until all requested jobs have left the queue and then query states."""
     if not job_ids:
         return {}
     ids = ",".join(sorted(set(str(job_id) for job_id in job_ids if str(job_id).strip())))
@@ -96,6 +107,7 @@ def wait_for_slurm_jobs(job_ids: list[str]) -> dict[str, str]:
 
 
 def list_current_user_jobs() -> list[QueuedSlurmJob]:
+    """List currently visible jobs for the current Unix user."""
     try:
         proc = subprocess.run(
             ["squeue", "--me", "-h", "-o", "%A|%j|%T|%Z"],
@@ -132,6 +144,7 @@ def list_current_user_jobs() -> list[QueuedSlurmJob]:
 
 
 def parse_sacct_output(stdout: str) -> dict[str, str]:
+    """Collapse raw ``sacct`` output into one best state per top-level job."""
     parsed: dict[str, str] = {}
     for raw_line in stdout.splitlines():
         line = raw_line.strip()
@@ -160,6 +173,7 @@ def parse_sacct_output(stdout: str) -> dict[str, str]:
 
 
 def is_terminal_state(state: str | None) -> bool:
+    """Return ``True`` when a Slurm state represents a finished job."""
     if not state:
         return False
     normalized = _normalize_state(state)
@@ -167,6 +181,7 @@ def is_terminal_state(state: str | None) -> bool:
 
 
 def is_success_state(state: str | None) -> bool:
+    """Return ``True`` when a Slurm state represents successful completion."""
     if not state:
         return False
     normalized = _normalize_state(state)

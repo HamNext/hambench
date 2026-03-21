@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+"""Celery tasks that implement Hambench's unified orchestrated workflow.
+
+The overall lifecycle is:
+1. ``start_workflow`` creates one case workdir and stores a queue snapshot.
+2. Periodic dispatchers move tasks through md -> prepare -> infer -> postprocess.
+3. Pollers read stage-job state and either advance, fail, interrupt, or recover.
+4. Submission-level helpers aggregate multiple workflow tasks for train/predict.
+"""
+
 import heapq
 import json
 import logging
@@ -34,6 +43,7 @@ logger = logging.getLogger(__name__)
 CONFIG: OrchestratorConfig = load_orchestrator_config_from_env()
 SUBMISSION_HASH = "workflow_submissions"
 
+# Redis queue names track the coarse-grained workflow phase for each case.
 QUEUE_PENDING = "pending_tasks"
 QUEUE_MD_WAITING = "md_waiting_tasks"
 QUEUE_PREPARE_WAITING = "openmx_waiting_tasks"
@@ -56,6 +66,7 @@ TERMINAL_JOB_STATES = {"success", "failed", "interrupted"}
 
 
 def _status_dir(workdir: Path) -> Path:
+    """Return the directory that stores success/failure/interruption markers."""
     return workdir / "status"
 
 
@@ -68,6 +79,7 @@ def _case_stage_dir(workdir: str | Path, *parts: str) -> Path:
 
 
 def _connect_redis(config: OrchestratorConfig) -> redis.StrictRedis[Any]:
+    """Connect to Redis with a bounded retry window during worker startup."""
     client = redis.StrictRedis(
         host=config.redis_host,
         port=int(config.redis_port),
@@ -87,6 +99,8 @@ def _connect_redis(config: OrchestratorConfig) -> redis.StrictRedis[Any]:
             time.sleep(1.0)
 
 
+# These singletons are process-wide coordination points shared by all Celery
+# tasks in this worker process.
 redis_client = _connect_redis(CONFIG)
 celery_app = Celery("hambench.orchestrator", broker=CONFIG.broker_url(), backend=CONFIG.backend_url())
 stage_job_manager = StageJobManager(
@@ -119,6 +133,7 @@ WORKFLOW_SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
 
 @celery_app.on_after_configure.connect
 def setup_periodic_tasks(sender: Celery, **kwargs: Any) -> None:  # pragma: no cover - exercised by runtime
+    """Register the periodic maintenance and dispatch tasks for the worker."""
     periodic = CONFIG.periodic_tasks
     sender.add_periodic_task(float(periodic.get("update_partition_interval", 10.0)), update_slurm_partition_status_task.s())
     sender.add_periodic_task(float(periodic.get("dispatch_md_interval", 2.0)), dispatch_md_tasks.s())
@@ -139,6 +154,7 @@ def setup_periodic_tasks(sender: Celery, **kwargs: Any) -> None:  # pragma: no c
 
 @celery_app.task
 def update_slurm_partition_status_task() -> str:
+    """Refresh cached Slurm partition inventory used by later dispatch decisions."""
     try:
         data = update_slurm_partition_status_cache(redis_client)
         return f"updated {len(data)} slurm partitions"
@@ -149,6 +165,7 @@ def update_slurm_partition_status_task() -> str:
 
 @celery_app.task(bind=True, autoretry_for=(redis.RedisError,), retry_kwargs={"max_retries": 1}, default_retry_delay=5)
 def start_workflow(self: Any, structure_file_path: str, workflow_params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Create one workflow snapshot and enqueue it at the first required stage."""
     structure_path = Path(str(structure_file_path)).expanduser().resolve()
     if not structure_path.exists():
         raise FileNotFoundError(f"structure file not found: {structure_path}")
@@ -198,6 +215,7 @@ def start_workflow(self: Any, structure_file_path: str, workflow_params: dict[st
 
 
 def _prepare_workflow_workdir(*, workdir: Path, structure_path: Path, workflow_params: dict[str, Any]) -> None:
+    """Create a clean per-case workdir while protecting input artifacts."""
     protected = [structure_path]
     model_raw = workflow_params.get("model")
     if model_raw:
@@ -209,6 +227,7 @@ def _prepare_workflow_workdir(*, workdir: Path, structure_path: Path, workflow_p
 
 @celery_app.task
 def dispatch_md_tasks() -> str:
+    """Try to launch queued MD stage jobs that now have available resources."""
     return _dispatch_stage(
         source_queue=QUEUE_MD_WAITING,
         target_queue=QUEUE_MD_WAITING,
@@ -222,6 +241,7 @@ def dispatch_md_tasks() -> str:
 
 @celery_app.task
 def dispatch_prepare_tasks() -> str:
+    """Try to launch queued prepare stage jobs that now have available resources."""
     return _dispatch_stage(
         source_queue=QUEUE_PREPARE_WAITING,
         target_queue=QUEUE_PREPARE_WAITING,
@@ -235,6 +255,7 @@ def dispatch_prepare_tasks() -> str:
 
 @celery_app.task
 def dispatch_infer_tasks() -> str:
+    """Try to launch queued infer stage jobs or attach them to hot services."""
     return _dispatch_stage(
         source_queue=QUEUE_INFER_WAITING,
         target_queue=QUEUE_INFER_WAITING,
@@ -248,6 +269,7 @@ def dispatch_infer_tasks() -> str:
 
 @celery_app.task
 def dispatch_postprocess_tasks() -> str:
+    """Try to launch queued postprocess stage jobs that now have resources."""
     return _dispatch_stage(
         source_queue=QUEUE_POST_WAITING,
         target_queue=QUEUE_POST_WAITING,
@@ -261,6 +283,7 @@ def dispatch_postprocess_tasks() -> str:
 
 @celery_app.task
 def prewarm_hot_infer_service_task(task_id: str, workflow_params: dict[str, Any]) -> str:
+    """Start warming a hot infer service ahead of the actual infer stage."""
     try:
         service = _ensure_hot_infer_service(workflow_params, wait_ready=False)
         _attach_hot_infer_service_to_task(task_id, service=service)
@@ -272,6 +295,7 @@ def prewarm_hot_infer_service_task(task_id: str, workflow_params: dict[str, Any]
 
 @celery_app.task
 def poll_stage_jobs_and_advance() -> str:
+    """Refresh running stage jobs and move workflows to their next states."""
     md_done = _process_md_waiting_tasks()
     prepared = _process_prepare_waiting_tasks()
     inferred = _process_infer_waiting_tasks()
@@ -282,6 +306,7 @@ def poll_stage_jobs_and_advance() -> str:
 
 @celery_app.task
 def cleanup_hot_infer_services_task() -> str:
+    """Reap stale or unhealthy hot inference services."""
     result = hot_infer_manager.reclaim_idle_services(
         idle_ttl_sec=float(CONFIG.hot_infer.get("idle_ttl_sec", 1800.0)),
         max_startup_age_sec=float(CONFIG.hot_infer.get("max_startup_age_sec", CONFIG.hot_infer.get("startup_timeout", 300.0))),
@@ -295,6 +320,7 @@ def cleanup_hot_infer_services_task() -> str:
 
 @celery_app.task
 def cleanup_stale_locks_and_counters() -> str:
+    """Clear stale locks/counters that can survive worker crashes."""
     active_task_ids = set(redis_client.hkeys(QUEUE_PENDING))
     active_task_ids.update(redis_client.hkeys(QUEUE_MD_WAITING))
     active_task_ids.update(redis_client.hkeys(QUEUE_PREPARE_WAITING))
@@ -316,6 +342,7 @@ def cleanup_stale_locks_and_counters() -> str:
 
 @celery_app.task
 def recover_stuck_tasks() -> str:
+    """Rebuild queue state from snapshots and release stale processing locks."""
     restored = _recover_task_snapshots()
     threshold = float(CONFIG.workflow.get("stuck_task_threshold", 3600))
     recovered = 0
@@ -349,6 +376,7 @@ def recover_stuck_tasks() -> str:
 
 @celery_app.task
 def cleanup_completed_task_files() -> str:
+    """Optionally prune large temporary files from completed workflows."""
     suffixes = tuple(str(item) for item in CONFIG.workflow.get("cleanup_suffixes", []))
     removed = 0
     for task_id, data in _load_queue_payloads(QUEUE_COMPLETED).items():
@@ -688,6 +716,7 @@ def _mark_task_interrupted(
 
 
 def interrupt_workflow(task_id: str, *, reason: str = "interrupted by hambench stop") -> dict[str, Any]:
+    """Interrupt one workflow regardless of which queue or stage currently owns it."""
     current = task_status(task_id)
     if current is None:
         return {"task_id": task_id, "status": "missing"}
@@ -783,6 +812,7 @@ def interrupt_workflow(task_id: str, *, reason: str = "interrupted by hambench s
 
 
 def resume_workflow(task_id: str) -> dict[str, Any]:
+    """Resume a previously interrupted workflow from its recorded resume point."""
     current = task_status(task_id)
     if current is None:
         return {"task_id": task_id, "status": "missing"}
@@ -856,6 +886,7 @@ def _dispatch_stage(
     submit_fn: Any,
     move_after_submit: bool,
 ) -> str:
+    """Generic dispatcher used by md/prepare/infer/postprocess periodic tasks."""
     queue_items = _load_queue_payloads(source_queue)
     if not queue_items:
         return f"{stage}: idle"
@@ -910,6 +941,7 @@ def _submit_md_job(
     running_set_key: str,
     move_after_submit: bool,
 ) -> bool:
+    """Submit one MD stage job and update the workflow snapshot accordingly."""
     payload = _build_md_payload(data)
     slurm_options = _resolve_stage_execution(data["workflow_params"], stage="md", ncpus_hint=_md_ncpus(data["workflow_params"]))
     record = stage_job_manager.submit_job(
@@ -941,7 +973,8 @@ def _submit_prepare_job(
     target_queue: str,
     running_set_key: str,
     move_after_submit: bool,
- ) -> bool:
+) -> bool:
+    """Submit one prepare stage job and update the workflow snapshot accordingly."""
     payload = _build_prepare_payload(data)
     slurm_options = _resolve_stage_execution(data["workflow_params"], stage="prepare", ncpus_hint=_prepare_ncpus(payload))
     record = stage_job_manager.submit_job(
@@ -988,6 +1021,7 @@ def _submit_infer_job(
     running_set_key: str,
     move_after_submit: bool,
 ) -> bool:
+    """Submit one infer stage job or attach the task to a hot infer service."""
     payload = _build_infer_payload(data)
     slurm_options = _resolve_stage_execution(data["workflow_params"], stage="infer", ncpus_hint=_infer_ncpus(data["workflow_params"]))
     if _should_use_hot_infer(data["workflow_params"]):
@@ -1094,6 +1128,7 @@ def _submit_postprocess_job(
     running_set_key: str,
     move_after_submit: bool,
 ) -> bool:
+    """Submit one postprocess stage job and update the workflow snapshot."""
     payload = _build_postprocess_payload(data)
     slurm_options = _resolve_stage_execution(data["workflow_params"], stage="postprocess", ncpus_hint=_postprocess_ncpus(data["workflow_params"]))
     record = stage_job_manager.submit_job(
@@ -1119,6 +1154,7 @@ def _submit_postprocess_job(
 
 
 def _process_prepare_waiting_tasks() -> int:
+    """Poll submitted prepare jobs and advance successful workflows to infer."""
     processed = 0
     for task_id, data in _load_queue_payloads(QUEUE_PREPARE_WAITING).items():
         job_id = data.get("prepare_job_id")
@@ -1188,6 +1224,7 @@ def _process_prepare_waiting_tasks() -> int:
 
 
 def _process_md_waiting_tasks() -> int:
+    """Poll submitted MD jobs and advance successful workflows to prepare."""
     processed = 0
     for task_id, data in _load_queue_payloads(QUEUE_MD_WAITING).items():
         job_id = data.get("md_job_id")
@@ -1250,6 +1287,7 @@ def _process_md_waiting_tasks() -> int:
 
 
 def _process_infer_waiting_tasks() -> int:
+    """Poll infer jobs or hot infer requests and advance them to postprocess."""
     processed = 0
     for task_id, data in _load_queue_payloads(QUEUE_INFER_WAITING).items():
         job_id = data.get("infer_job_id")
@@ -1360,6 +1398,7 @@ def _process_infer_waiting_tasks() -> int:
 
 
 def _process_postprocess_waiting_tasks() -> int:
+    """Poll postprocess jobs and finalize completed workflow cases."""
     processed = 0
     for task_id, data in _load_queue_payloads(QUEUE_POST_WAITING).items():
         job_id = data.get("postprocess_job_id")
@@ -1482,6 +1521,7 @@ def _resolve_workdir(*, task_id: str, structure_path: Path, workflow_params: dic
 
 
 def _build_md_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Build the serialized payload consumed by the MD stage job."""
     workflow_params = dict(data["workflow_params"])
     structure_path = workflow_params.get("structure_path") or data["structure_file_path"]
     if not structure_path:
@@ -1505,6 +1545,7 @@ def _effective_structure_path(data: dict[str, Any]) -> str:
 
 
 def _build_prepare_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Build the serialized payload consumed by the prepare stage job."""
     workflow_params = dict(data["workflow_params"])
     payload = dict(workflow_params)
     structure_path = _effective_structure_path(data)
@@ -1522,6 +1563,7 @@ def _build_prepare_payload(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _build_infer_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Build the serialized payload consumed by the infer stage job."""
     workflow_params = dict(data["workflow_params"])
     prepare_result = dict(data.get("results", {}).get("prepare") or {})
     prepare_artifacts = dict(prepare_result.get("artifacts") or {})
@@ -1550,6 +1592,7 @@ def _build_infer_payload(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _build_postprocess_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Build the serialized payload consumed by the postprocess stage job."""
     workflow_params = dict(data["workflow_params"])
     prepare_result = dict(data.get("results", {}).get("prepare") or {})
     prepare_artifacts = dict(prepare_result.get("artifacts") or {})
@@ -1586,6 +1629,7 @@ def _build_postprocess_payload(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _build_train_payload(submission: dict[str, Any]) -> dict[str, Any]:
+    """Build the serialized payload for the submission-level train job."""
     config = dict(submission.get("config") or {})
     out_root = Path(str(config["out"])).expanduser().resolve()
     graph_data_paths: list[str] = []

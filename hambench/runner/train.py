@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+"""Training helpers for Hambench's single-node, single-GPU train mode.
+
+The unified workflow still begins with OpenMX preprocessing; this module starts
+from the generated graph files, packs them into LMDB, and launches HamNet
+Lightning training or fine-tuning.
+"""
+
 import json
 import pickle
 from dataclasses import dataclass
@@ -27,6 +34,8 @@ DEFAULT_LMDB_BATCH_SIZE = 100
 
 @dataclass(frozen=True)
 class PreparedTrainingDataset:
+    """Materialized LMDB dataset plus split metadata for one training run."""
+
     lmdb_path: Path
     split_path: Path
     num_graphs: int
@@ -44,10 +53,14 @@ def run_training_job(
     model_path: str | Path | None,
     nao_max: int | None,
 ) -> dict[str, Any]:
+    """Run a full HamNet train or fine-tune job from prepared graph files."""
     dataset_dir = (output_dir / "dataset" / "graph_data.lmdb").resolve()
     split_path = (output_dir / "dataset" / "split.npz").resolve()
     checkpoints_dir = (output_dir / "checkpoints").resolve()
     artifacts_dir = (output_dir / "artifacts").resolve()
+    # Training always consumes the same normalized graph format produced by the
+    # prepare stage; LMDB materialization is the boundary expected by HamNet's
+    # training datamodule.
     dataset = build_training_dataset(
         graph_paths=graph_paths,
         lmdb_path=dataset_dir,
@@ -196,6 +209,7 @@ def build_training_dataset(
     split_path: Path,
     expected_nao_max: int | None,
 ) -> PreparedTrainingDataset:
+    """Convert prepared graph files into an LMDB dataset plus train/val split."""
     records = _load_training_graph_records(graph_paths, expected_nao_max=expected_nao_max)
     lmdb_path.parent.mkdir(parents=True, exist_ok=True)
     _write_graph_lmdb(records=records, lmdb_path=lmdb_path)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+"""Manage reusable hot inference services that keep HamNet models in GPU memory."""
+
 import hashlib
 import json
 import logging
@@ -23,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class HotInferServiceRecord:
+    """Persistent record describing one hot inference service instance."""
+
     service_id: str
     service_key: str
     model_path: str
@@ -67,6 +71,7 @@ _TASK_SERVICE_FIELD_NAMES = tuple(field.name for field in fields(HotInferService
 
 
 def task_service_snapshot(service: dict[str, Any] | HotInferServiceRecord | None) -> dict[str, Any] | None:
+    """Strip internal-only fields before storing a service snapshot on a task."""
     if service is None:
         return None
     payload = service.to_dict() if isinstance(service, HotInferServiceRecord) else dict(service)
@@ -74,6 +79,8 @@ def task_service_snapshot(service: dict[str, Any] | HotInferServiceRecord | None
 
 
 class HotInferManager:
+    """Create, reuse, refresh, and reap hot inference services."""
+
     def __init__(
         self,
         *,
@@ -119,6 +126,7 @@ class HotInferManager:
         redis_client: Any | None = None,
         wait_ready: bool = True,
     ) -> dict[str, Any]:
+        """Return a ready-or-provisioning hot infer service for one model/device pair."""
         model_path = model_path.expanduser().resolve()
         device = _require_cuda_device(device)
         service_key = _service_key(
@@ -352,6 +360,7 @@ class HotInferManager:
         max_startup_age_sec: float | None = None,
         keep_warm_service_keys: set[str] | None = None,
     ) -> dict[str, Any]:
+        """Stop services that are idle, stale, unhealthy, or no longer needed."""
         now_ts = float(now if now is not None else time.time())
         idle_ttl = float(self.idle_ttl_sec if idle_ttl_sec is None else idle_ttl_sec)
         max_startup_age = float(self.max_startup_age_sec if max_startup_age_sec is None else max_startup_age_sec)
@@ -709,6 +718,7 @@ class HotInferManager:
 
 
 def cancel_hot_infer_services(state_dir: Path) -> list[str]:
+    """Best-effort cleanup helper used when the whole runtime is being purged."""
     manager = HotInferManager(state_dir=state_dir)
     return manager.cancel_all()
 

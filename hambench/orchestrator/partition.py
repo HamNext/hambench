@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Slurm partition discovery and lightweight capacity reservation helpers.
+
+The orchestrator uses this module to map stage resource requests onto concrete
+CPU/GPU partitions while trying to avoid oversubscribing obviously idle counts.
+"""
+
 import json
 import logging
 import re
@@ -22,6 +28,7 @@ class InsufficientSlurmResourcesError(RuntimeError):
 
 
 def scan_slurm_partition_inventory() -> dict[str, dict[str, Any]]:
+    """Collect a best-effort partition inventory from Slurm commands."""
     try:
         return _scan_partition_inventory_from_nodes()
     except Exception as exc:
@@ -34,6 +41,7 @@ def update_slurm_partition_status_cache(
     *,
     partitions_key: str = PARTITION_STATUS_KEY,
 ) -> dict[str, dict[str, Any]]:
+    """Refresh the Redis cache that dispatch code consults for partition choice."""
     aggregated = scan_slurm_partition_inventory()
     pipe = redis_client.pipeline()
     pipe.delete(partitions_key)
@@ -60,6 +68,7 @@ def reserve_best_partition(
     partitions_key: str = PARTITION_STATUS_KEY,
     require_available: bool = False,
 ) -> str:
+    """Select a partition and pessimistically decrement cached idle resources."""
     requested_cpus = max(0, int(ncpus))
     requested_gpus = max(0, int(gpus))
     cached = _load_partition_records(redis_client, partitions_key=partitions_key)
@@ -161,6 +170,7 @@ def select_partition_for_resources(
     partitions_key: str = PARTITION_STATUS_KEY,
     require_available: bool = False,
 ) -> str:
+    """Return the best partition for a resource request with optional Redis cache."""
     partition_type = GPU_PARTITION if int(gpus) > 0 else CPU_PARTITION
     if redis_client is not None:
         return reserve_best_partition(

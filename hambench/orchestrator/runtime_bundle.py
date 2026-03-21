@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+"""Launch and supervise the backend processes inside one Slurm bundle job."""
+
 import argparse
 import json
 import logging
@@ -36,6 +38,8 @@ def _resolve_executable(name: str) -> str | None:
 
 @dataclass
 class BundleConfig:
+    """Resolved configuration for one backend bundle process tree."""
+
     runtime_config_path: Path
     project_root: Path
     package_root: Path
@@ -51,6 +55,8 @@ class BundleConfig:
 
 
 class BackendBundle:
+    """Own the child processes that make up one Hambench backend bundle."""
+
     def __init__(self, config: BundleConfig) -> None:
         self.config = config
         self.children: list[subprocess.Popen[bytes] | subprocess.Popen[str]] = []
@@ -60,6 +66,7 @@ class BackendBundle:
         self._stopping = False
 
     def _child_env(self) -> dict[str, str]:
+        """Build the environment inherited by Redis, Celery, and the HTTP server."""
         env = dict(os.environ)
         pythonpath_entries = [
             str(self.config.package_root),
@@ -123,6 +130,7 @@ class BackendBundle:
         self.config.state_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def start(self) -> None:
+        """Start Redis, then Celery, then the HTTP server, and record their PIDs."""
         self.config.log_dir.mkdir(parents=True, exist_ok=True)
         self.config.redis_dir.mkdir(parents=True, exist_ok=True)
 

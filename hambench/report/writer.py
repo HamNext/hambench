@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+"""Write the final per-submission report in JSON and Markdown formats."""
+
 import json
 from pathlib import Path
 from typing import Any
 
 
 def write_run_report(out_dir: Path, report: dict[str, Any]) -> tuple[Path, Path]:
+    """Persist a structured report payload as both machine and human output."""
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "report.json"
     md_path = out_dir / "report.md"
@@ -19,6 +22,7 @@ def write_run_report(out_dir: Path, report: dict[str, Any]) -> tuple[Path, Path]
 
 
 def _to_markdown(report: dict[str, Any]) -> str:
+    """Render the aggregated report dictionary into a readable Markdown summary."""
     summary = report.get("summary", {})
     report_metrics = report.get("metrics", {})
     metrics = report_metrics.get("p0", {})

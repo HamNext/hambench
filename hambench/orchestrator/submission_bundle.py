@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+"""Helpers for packaging submit requests with optional uploaded structures.
+
+CLI submission can either send pure JSON or a tarball bundle when structures are
+local paths. The server-side extractor reverses that packaging into the same
+normalized submit request format.
+"""
+
 import json
 import tarfile
 import tempfile
@@ -17,11 +24,14 @@ UPLOAD_KEYS: tuple[str, ...] = ("structures",)
 
 @dataclass
 class PreparedSubmitRequest:
+    """Client-side submit payload plus temporary resources to clean up later."""
+
     request_kwargs: dict[str, Any]
     _tempdir: tempfile.TemporaryDirectory[str] | None = None
     _open_files: list[Any] = field(default_factory=list)
 
     def close(self) -> None:
+        """Close open file handles and remove temporary bundle directories."""
         for handle in self._open_files:
             try:
                 handle.close()
@@ -34,6 +44,7 @@ class PreparedSubmitRequest:
 
 
 def prepare_submit_request(config: dict[str, Any]) -> PreparedSubmitRequest:
+    """Build either a JSON request or a multipart upload bundle for submit."""
     uploads = _collect_uploads(config)
     payload = {"config": config}
     if not uploads:
@@ -59,6 +70,7 @@ def prepare_submit_request(config: dict[str, Any]) -> PreparedSubmitRequest:
 
 
 def extract_submit_request(request: Request, *, upload_root: Path) -> dict[str, Any]:
+    """Decode a public submit HTTP request into Hambench's internal payload."""
     if request.is_json:
         payload = request.get_json(silent=True) or {}
         if not isinstance(payload, dict):
@@ -107,6 +119,7 @@ def extract_submit_request(request: Request, *, upload_root: Path) -> dict[str, 
 
 
 def _collect_uploads(config: dict[str, Any]) -> list[tuple[str, Path]]:
+    """Collect local paths that must be bundled and uploaded with the request."""
     uploads: list[tuple[str, Path]] = []
     for key in UPLOAD_KEYS:
         value = config.get(key)
@@ -120,6 +133,7 @@ def _collect_uploads(config: dict[str, Any]) -> list[tuple[str, Path]]:
 
 
 def _write_archive(path: Path, uploads: list[tuple[str, Path]]) -> list[dict[str, str]]:
+    """Create the tar.gz upload bundle and return its manifest entries."""
     manifest: list[dict[str, str]] = []
     with tarfile.open(path, "w:gz") as tar:
         for key, source in uploads:
@@ -137,6 +151,7 @@ def _write_archive(path: Path, uploads: list[tuple[str, Path]]) -> list[dict[str
 
 
 def _safe_extract_tar(archive_path: Path, target_dir: Path) -> None:
+    """Safely extract a tar archive while preventing path traversal."""
     target_dir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive_path, "r:gz") as tar:
         for member in tar.getmembers():

@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Aggregate workflow outputs into one submission-level report.
+
+This layer reads the case directories produced by the orchestrated workflow and
+turns them into a stable report payload consumed by the CLI and final artifacts.
+"""
+
 import hashlib
 import json
 from pathlib import Path
@@ -27,6 +33,7 @@ def ensure_submission_report(
     *,
     workflows: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[Path, Path] | None:
+    """Return existing report paths or build fresh ones for terminal submissions."""
     state = str(submission.get("state", "")).strip().lower()
     if state not in _TERMINAL_SUBMISSION_STATES:
         return _existing_report_paths(submission)
@@ -43,6 +50,7 @@ def write_submission_report(
     *,
     workflows: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[Path, Path]:
+    """Build and write the aggregated report for one submission."""
     out_dir = _submission_out_dir(submission)
     if out_dir is None:
         raise ValueError("submission config missing out")
@@ -55,6 +63,7 @@ def build_submission_report(
     *,
     workflows: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """Construct the full report payload from submission and workflow snapshots."""
     out_dir = _submission_out_dir(submission)
     config = _mapping(submission.get("config"))
     workflow_map = {

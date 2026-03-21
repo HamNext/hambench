@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+"""Load and normalize the orchestrator runtime configuration.
+
+The HTTP server, Celery workers and stage dispatch logic all consume the same
+config object built here. Centralizing defaults keeps local startup and Slurm
+runtime bundle behavior aligned.
+"""
+
 import json
 import os
 from dataclasses import dataclass, field
@@ -72,6 +79,8 @@ def _default_hot_infer() -> dict[str, Any]:
 
 @dataclass
 class OrchestratorConfig:
+    """Fully normalized orchestrator configuration tree."""
+
     host: str = "0.0.0.0"
     port: int = 8010
     advertise_host: str | None = None
@@ -99,13 +108,16 @@ class OrchestratorConfig:
     )
 
     def broker_url(self) -> str:
+        """Return the effective Celery broker URL."""
         return self.celery_broker_url or f"redis://{self.redis_host}:{self.redis_port}/{self.redis_db}"
 
     def backend_url(self) -> str:
+        """Return the effective Celery result backend URL."""
         return self.celery_backend_url or f"redis://{self.redis_host}:{self.redis_port}/{self.redis_db}"
 
 
 def set_active_config_path(path: str | Path | None) -> None:
+    """Remember the config path in the environment for child processes."""
     if path in (None, ""):
         os.environ.pop(CONFIG_ENV_NAME, None)
         return
@@ -113,6 +125,7 @@ def set_active_config_path(path: str | Path | None) -> None:
 
 
 def get_active_config_path() -> Path | None:
+    """Return the active config path from the environment, if present."""
     raw = os.environ.get(CONFIG_ENV_NAME)
     if not raw:
         return None
@@ -120,6 +133,7 @@ def get_active_config_path() -> Path | None:
 
 
 def load_orchestrator_config_from_env() -> OrchestratorConfig:
+    """Load the active orchestrator config referenced by the environment."""
     path = get_active_config_path()
     if path is None:
         cfg = build_orchestrator_config({}, base_dir=Path.cwd())
@@ -131,6 +145,7 @@ def load_orchestrator_config_from_env() -> OrchestratorConfig:
 
 
 def build_orchestrator_config(section: dict[str, Any], *, base_dir: Path) -> OrchestratorConfig:
+    """Normalize raw config payloads into an ``OrchestratorConfig`` instance."""
     data = _normalize_keys(section)
     state_dir = _resolve_path(data.get("state_dir", "orchestrator_state"), base_dir=base_dir)
     stage_state_dir = _resolve_path(

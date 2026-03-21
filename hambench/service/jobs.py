@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Persistent stage-job manager backed by per-job state directories.
+
+The orchestrator uses this module to launch Slurm jobs, poll them, and recover
+status after restarts without keeping everything solely in memory.
+"""
+
 import json
 import logging
 import shlex
@@ -25,6 +31,8 @@ TERMINAL_STAGE_STATES = {"success", "failed", "interrupted"}
 
 @dataclass
 class StageJobRecord:
+    """Serializable snapshot of one stage job known to Hambench."""
+
     job_id: str
     job_type: str
     state: str
@@ -56,6 +64,8 @@ class StageJobRecord:
 
 
 class StageJobManager:
+    """Create, track, refresh, and cancel serialized stage jobs."""
+
     def __init__(
         self,
         *,
@@ -79,6 +89,7 @@ class StageJobManager:
         payload: dict[str, Any],
         slurm_options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """Create one stage-job directory, submit it to Slurm, and persist state."""
         job_id = uuid.uuid4().hex[:12]
         job_dir = self.jobs_dir / job_id
         job_dir.mkdir(parents=True, exist_ok=False)
@@ -117,12 +128,14 @@ class StageJobManager:
         return self.get_job(job_id)
 
     def list_jobs(self) -> list[dict[str, Any]]:
+        """Return all known stage jobs in reverse chronological order."""
         with self._lock:
             self._load_missing_jobs_from_disk()
             job_ids = list(self._jobs.keys())
         return [self.get_job(job_id) for job_id in sorted(job_ids, reverse=True)]
 
     def get_job(self, job_id: str) -> dict[str, Any]:
+        """Return one stage job after refreshing its latest on-disk state."""
         with self._lock:
             record = self._load_job_from_disk(job_id) or self._jobs.get(job_id)
         if record is None:
@@ -131,6 +144,7 @@ class StageJobManager:
         return record.to_dict()
 
     def get_result(self, job_id: str) -> dict[str, Any] | None:
+        """Return the stage result payload if the job has produced one."""
         with self._lock:
             record = self._load_job_from_disk(job_id) or self._jobs.get(job_id)
         if record is None:

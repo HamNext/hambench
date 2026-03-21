@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Prepare raw structures for HamNet inference via mandatory OpenMX preprocessing.
+
+This module turns an input structure into a normalized ``graph_data.npz`` that
+contains the exact fields required by the rest of the unified Hambench workflow.
+"""
+
 import json
 import logging
 import math
@@ -27,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 def _resolve_openmx_runtime_root() -> Path:
+    """Locate the bundled OpenMX helper runtime shipped with Hambench."""
     root = Path(__file__).resolve().parents[1] / "vendor" / "flow"
     utils_dir = root / "openmx-flow" / "utils_openmx"
     if utils_dir.exists():
@@ -43,6 +50,8 @@ def _resolve_openmx_runtime_path(*parts: str) -> Path:
 
 @dataclass
 class CaseInput:
+    """Minimal description of one case entering the prepare stage."""
+
     case_id: str
     source_path: Path
     structure_path: Path | None = None
@@ -51,6 +60,8 @@ class CaseInput:
 
 @dataclass
 class PrepareConfig:
+    """Normalized OpenMX prepare configuration for one case."""
+
     ham_type: str = "openmx"
     units: dict[str, str] = field(
         default_factory=lambda: {"energy": "Hartree", "length": "Bohr"}
@@ -71,6 +82,8 @@ class PrepareConfig:
 
 @dataclass
 class PreparedCase:
+    """Prepare-stage output consumed by later inference and postprocess steps."""
+
     case: CaseInput
     inference_input: dict[str, Any]
     raw_graph: dict[str, Any]
@@ -78,6 +91,7 @@ class PreparedCase:
 
 
 def discover_cases(structures: Path) -> list[CaseInput]:
+    """Discover one or more cases from a file, directory, or case tree."""
     structures = structures.resolve()
     if not structures.exists():
         raise FileNotFoundError(f"structures path not found: {structures}")
@@ -112,6 +126,11 @@ def prepare_case(
     workdir: Path,
     config: PrepareConfig,
 ) -> PreparedCase:
+    """Run the full prepare stage for one case.
+
+    Hambench deliberately requires structure-driven OpenMX preprocessing now, so
+    this function always regenerates graph data from the provided structure.
+    """
     notes: list[str] = []
 
     if case.structure_path is None:
@@ -137,6 +156,9 @@ def prepare_case(
             f"case {case.case_id} did not produce graph_data after OpenMX preprocessing"
         )
 
+    # OpenMX helper scripts and HamNet do not share exactly the same graph
+    # conventions. Canonicalization is the contract boundary that makes the
+    # downstream pipeline deterministic.
     raw_graph = _canonicalize_graph_for_hamnet(
         load_graph_data_any(case.graph_data_path),
         config=config,
@@ -147,11 +169,13 @@ def prepare_case(
 
 
 def load_graph_data_any(path: Path) -> dict[str, Any]:
+    """Load a flat ``npz`` graph file into a plain Python dictionary."""
     with np.load(path, allow_pickle=True) as npz:
         return {k: _to_numpy(npz[k]) for k in npz.files}
 
 
 def write_graph_data_flat(path: Path, graph: dict[str, Any]) -> Path:
+    """Write a normalized graph dictionary back to a flat ``npz`` file."""
     payload = {
         str(key): _to_numpy(value)
         for key, value in graph.items()
@@ -163,6 +187,7 @@ def write_graph_data_flat(path: Path, graph: dict[str, Any]) -> Path:
 
 
 def graph_to_inference_input(graph: dict[str, Any]) -> dict[str, Any]:
+    """Extract the subset of graph fields that HamNet inference actually reads."""
     required = ("z", "pos", "edge_index", "nbr_shift", "inv_edge_idx")
     missing = [k for k in required if k not in graph]
     if missing:
@@ -192,6 +217,7 @@ def graph_to_inference_input(graph: dict[str, Any]) -> dict[str, Any]:
 
 
 def _canonicalize_graph_for_hamnet(graph: dict[str, Any], *, config: PrepareConfig) -> dict[str, Any]:
+    """Normalize OpenMX graph data into Hambench/HamNet canonical field names."""
     canonical = {str(key): _to_numpy(value) for key, value in graph.items()}
     edge_index = canonical.get("edge_index")
     if edge_index is not None:
@@ -425,12 +451,14 @@ def _sanitize_case_id(name: str) -> str:
 
 
 def _try_generate_graph_data(case: CaseInput, workdir: Path, config: PrepareConfig) -> Path | None:
+    """Run the configured graph-generation backend for one case, if supported."""
     if case.structure_path is None:
         return None
     return _generate_graph_data_openmx(case, workdir, config)
 
 
 def _generate_graph_data_openmx(case: CaseInput, workdir: Path, config: PrepareConfig) -> Path:
+    """Drive the bundled OpenMX helper workflow and return ``graph_data.npz``."""
     if config.openmx_nao_max is None:
         raise ValueError("openmx requires openmx_nao_max; set it in config or enable model-based defaulting")
 
@@ -538,6 +566,7 @@ def _required_openmx_outputs(scf_dir: Path, config: PrepareConfig) -> dict[str, 
 
 
 def _ensure_openmx_outputs(*, case: CaseInput, scf_dir: Path, dat_path: Path, config: PrepareConfig) -> None:
+    """Verify that mandatory OpenMX outputs exist before graph extraction starts."""
     requires_scf = _openmx_requires_scf(config)
     outputs = _required_openmx_outputs(scf_dir, config)
     missing = {key: path for key, path in outputs.items() if not path.exists()}
@@ -627,6 +656,7 @@ def _materialize_structure_for_openmx(structure_path: Path, out_dir: Path) -> Pa
 
 
 def _run_openmx_mode(*, scf_dir: Path, dat_path: Path, config: PrepareConfig, mode: str) -> None:
+    """Run one OpenMX helper mode and stream logs into deterministic file paths."""
     mode = str(mode or "none").strip().lower()
     if mode not in {"postprocess", "scf"}:
         raise RuntimeError(f"unsupported OpenMX mode: {mode}")

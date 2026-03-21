@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Validation and normalization for Hambench's public submit schema.
+
+The project deliberately exposes a strict whitelist of user-facing config keys.
+This module enforces that boundary before anything reaches the orchestrator.
+"""
+
 import os
 from pathlib import Path
 from typing import Any, Mapping
@@ -25,12 +31,14 @@ ALLOWED_SUBMIT_REQUEST_KEYS = frozenset({"config", "upload_dir"})
 
 
 def infer_submission_kind(payload: dict[str, Any], *, command_container: str) -> str:
+    """Validate a submit payload and return the internal submission kind."""
     del command_container
     validate_submit_payload(payload)
     return "workflow"
 
 
 def select_submit_section(payload: dict[str, Any]) -> dict[str, Any]:
+    """Extract the config section from wrapped or direct submit payloads."""
     mapping = _as_mapping(payload, field="submit request")
     config = mapping.get("config")
     if config is not None:
@@ -39,6 +47,7 @@ def select_submit_section(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_submit_payload(payload: Mapping[str, Any]) -> None:
+    """Reject any unknown public request or config keys."""
     mapping = _as_mapping(payload, field="submit request")
     config = mapping.get("config")
     if config is not None:
@@ -56,6 +65,7 @@ def normalize_submit_config(
     base_dir: Path | None = None,
     include_internal_fields: bool = True,
 ) -> dict[str, Any]:
+    """Normalize the public submit config into Hambench's internal schema."""
     config = _as_mapping(section, field="submit config")
     _validate_submit_config_keys(config)
     mode = _normalize_mode(config.get("mode"))
