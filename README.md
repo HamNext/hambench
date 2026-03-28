@@ -1,15 +1,15 @@
 # HamBench
 
-HamBench 是 HamNext 的统一编排入口。当前公开能力只保留两类提交：
+HamBench 是 HamNext 的统一编排入口。当前公开有两类提交模式：
 
 - `predict`
 - `train`
 
-两类提交都必须从结构输入开始，统一走 OpenMX 前处理；不再支持用户直接提交现成 `graph_data.npz` 走公开旁路。
+两类提交都必须从结构输入开始，统一走 OpenMX 前处理。
 
 ## Public CLI
 
-公共 CLI 仍然是 6 个子命令；其中 `status` 有 3 种常用用法：
+公共 CLI 有 6 个子命令；其中 `status` 有 3 种常用用法：
 
 ```bash
 python -m hambench start
@@ -48,14 +48,9 @@ python -m hambench purge
   - 删除 `.hambench_runtime/`
   - 不删除 `results/`
 
-注意：
-
-- `status --id` 已删除，不保留兼容别名
-- `submit --config` 读取的文件必须是“顶层就是提交配置”的 YAML/JSON，不能再包一层 `config:`
-
 ## Public HTTP API
 
-`start` 成功后会打印 backend URL。当前公共 HTTP 路径只有：
+`start` 成功后会打印 backend URL。当前公共 HTTP 路径有：
 
 - `GET /ready`
 - `POST /v1/submit`
@@ -75,7 +70,7 @@ python -m hambench purge
 
 ## Public Submit Schema
 
-公开提交配置只接受下面 9 个 key，其他 key 一律报错：
+公开提交配置接受下面 9 个 key：
 
 ```yaml
 mode: predict_or_train
