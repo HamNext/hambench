@@ -14,14 +14,27 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
-def _project_root() -> Path:
-    """Return the repository root so sibling packages can be imported locally."""
-    return Path(__file__).resolve().parents[2]
+def _project_root() -> Path | None:
+    """Return the repository root so sibling packages can be imported locally.
+
+    Hambench lives under ``<repo>/hambench/hambench`` while HamNet lives under
+    ``<repo>/hamnet/hamnet``. The orchestrator worker may start from an
+    arbitrary working directory, so this lookup must be based on ``__file__``
+    rather than the process CWD.
+    """
+    current = Path(__file__).resolve()
+    for parent in current.parents:
+        if (parent / "hamnet" / "hamnet" / "__init__.py").exists():
+            return parent
+    return None
 
 
 def ensure_local_hamnet_on_path() -> None:
     """Prepend local HamNet source roots to ``sys.path`` when they exist."""
-    for candidate in (_project_root(), _project_root() / "hamnet"):
+    project_root = _project_root()
+    if project_root is None:
+        return
+    for candidate in (project_root / "hamnet", project_root):
         if not candidate.exists():
             continue
         candidate_str = str(candidate)

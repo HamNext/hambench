@@ -28,7 +28,14 @@ from ..cluster.partition import (
     update_slurm_partition_status_cache,
 )
 from ..integrations.hamnet import get_hamnet_schema_version
-from ..md import md_requested, normalize_md_keys
+from ..md import (
+    MD_FAILURE_FILENAME,
+    MD_REPORT_FILENAME,
+    build_md_case_result,
+    load_md_report,
+    md_requested,
+    normalize_md_keys,
+)
 from .config import OrchestratorConfig, load_orchestrator_config_from_env
 from .hot_infer import HotInferManager, _service_key, task_service_snapshot
 from .resources import (
@@ -65,6 +72,7 @@ LOCK_PREFIX_MD = "md_processing_lock:"
 LOCK_PREFIX_PREPARE = "prepare_processing_lock:"
 LOCK_PREFIX_INFER = "infer_processing_lock:"
 LOCK_PREFIX_POST = "postprocess_processing_lock:"
+MD_GROUP_LOCK_PREFIX = "md_group_lock:"
 
 TERMINAL_JOB_STATES = {"success", "failed", "interrupted"}
 
@@ -946,15 +954,39 @@ def _submit_md_job(
     move_after_submit: bool,
 ) -> bool:
     """Submit one MD stage job and update the workflow snapshot accordingly."""
+    if _consume_shared_md_result(task_id, data=data, source_queue=source_queue):
+        return True
+
+    group_lock_key = _md_group_lock_key(data)
+    if not redis_client.set(group_lock_key, task_id, nx=True, ex=86400):
+        previous_status = str(data.get("status", "")).strip().lower()
+        data["status"] = "waiting_for_shared_md"
+        data["updated_at"] = time.time()
+        if previous_status != "waiting_for_shared_md":
+            data.setdefault("status_log", []).append(
+                {
+                    "timestamp": time.time(),
+                    "status": "waiting_for_shared_md",
+                    "message": "waiting for shared md trajectory at the same temperature",
+                }
+            )
+        _store_task(source_queue, task_id, data)
+        return False
+
     payload = _build_md_payload(data)
     slurm_options = _resolve_stage_execution(data["workflow_params"], stage="md", ncpus_hint=_md_ncpus(data["workflow_params"]))
-    record = stage_job_manager.submit_job(
-        job_type="md",
-        payload=payload,
-        slurm_options=slurm_options,
-    )
+    try:
+        record = stage_job_manager.submit_job(
+            job_type="md",
+            payload=payload,
+            slurm_options=slurm_options,
+        )
+    except Exception:
+        redis_client.delete(group_lock_key)
+        raise
     _update_stage_job_snapshot(data, stage="md", job=record, slurm_options=slurm_options)
     data["md_job_id"] = record["job_id"]
+    data["md_group_lock_key"] = group_lock_key
     data["status"] = "submitted_to_md"
     data["updated_at"] = time.time()
     data.setdefault("status_log", []).append(
@@ -1233,11 +1265,14 @@ def _process_md_waiting_tasks() -> int:
     for task_id, data in _load_queue_payloads(QUEUE_MD_WAITING).items():
         job_id = data.get("md_job_id")
         if not job_id:
+            if _consume_shared_md_result(task_id, data=data, source_queue=QUEUE_MD_WAITING):
+                processed += 1
             continue
         state = _stage_job_state(job_id)
         if state not in TERMINAL_JOB_STATES:
             continue
         _unregister_running_job(RUNNING_MD_JOBS, job_id)
+        _release_md_group_claim(data)
         if state == "interrupted":
             _refresh_stage_job_snapshot(data, stage="md", job_id=job_id)
             _clear_stage_submission_fields(data, stage="md")
@@ -1532,7 +1567,11 @@ def _build_md_payload(data: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("md stage requires structure_path")
     payload = dict(workflow_params)
     payload["structure_path"] = structure_path
-    payload["output_dir"] = str(Path(data["workdir"]).resolve() / "md")
+    shared_output_dir = workflow_params.get("md_output_dir")
+    if shared_output_dir:
+        payload["output_dir"] = str(Path(str(shared_output_dir)).expanduser().resolve())
+    else:
+        payload["output_dir"] = str(Path(data["workdir"]).resolve() / "md")
     payload.setdefault("case_id", workflow_params.get("case_id") or Path(str(data["structure_file_path"])).stem)
     return payload
 
@@ -1546,6 +1585,87 @@ def _effective_structure_path(data: dict[str, Any]) -> str:
         or data["workflow_params"].get("structure_path")
         or data["structure_file_path"]
     )
+
+
+def _md_shared_output_dir(data: dict[str, Any]) -> Path:
+    workflow_params = dict(data.get("workflow_params") or {})
+    raw = workflow_params.get("md_output_dir")
+    if raw not in (None, ""):
+        return Path(str(raw)).expanduser().resolve()
+    return _case_stage_dir(data["workdir"], "md")
+
+
+def _md_group_lock_key(data: dict[str, Any]) -> str:
+    return f"{MD_GROUP_LOCK_PREFIX}{_md_shared_output_dir(data)}"
+
+
+def _md_shared_report_path(data: dict[str, Any]) -> Path:
+    return _md_shared_output_dir(data) / MD_REPORT_FILENAME
+
+
+def _md_shared_failure_path(data: dict[str, Any]) -> Path:
+    return _md_shared_output_dir(data) / MD_FAILURE_FILENAME
+
+
+def _release_md_group_claim(data: dict[str, Any]) -> None:
+    key = str(data.pop("md_group_lock_key", "") or "").strip()
+    if key:
+        redis_client.delete(key)
+
+
+def _consume_shared_md_result(task_id: str, *, data: dict[str, Any], source_queue: str) -> bool:
+    report_path = _md_shared_report_path(data)
+    if report_path.exists():
+        workflow_params = dict(data.get("workflow_params") or {})
+        snapshot_index = int(workflow_params.get("md_snapshot_index", 0) or 0)
+        case_id = str(workflow_params.get("case_id") or Path(str(data["structure_file_path"])).stem)
+        try:
+            payload = build_md_case_result(
+                load_md_report(report_path),
+                snapshot_index=snapshot_index,
+                case_id=case_id,
+            )
+        except Exception:
+            return False
+        data["results"]["md"] = payload
+        data["artifacts"].update(dict(payload.get("artifacts") or {}))
+        data["status"] = "md_completed"
+        data["updated_at"] = time.time()
+        data.setdefault("status_log", []).append(
+            {
+                "timestamp": time.time(),
+                "status": "md_completed",
+                "message": f"md stage completed from shared trajectory: {report_path}",
+            }
+        )
+        if not _move_task(task_id, source_queue, QUEUE_PREPARE_WAITING, data):
+            _mark_task_failed(
+                task_id,
+                queue_name=source_queue,
+                data=data,
+                stage_name="1/4: md",
+                error="failed to move task to prepare queue after shared md success",
+            )
+        return True
+
+    failure_path = _md_shared_failure_path(data)
+    if failure_path.exists():
+        try:
+            failure_payload = json.loads(failure_path.read_text(encoding="utf-8"))
+        except Exception:
+            failure_payload = {}
+        message = str(failure_payload.get("error") or f"shared md trajectory failed: {failure_path}")
+        if failure_payload.get("traceback"):
+            message = f"{message}\n{failure_payload['traceback']}"
+        _mark_task_failed(
+            task_id,
+            queue_name=source_queue,
+            data=data,
+            stage_name="1/4: md",
+            error=message,
+        )
+        return True
+    return False
 
 
 def _build_prepare_payload(data: dict[str, Any]) -> dict[str, Any]:
@@ -1702,7 +1822,9 @@ def _task_still_needs_hot_infer(queue_name: str, data: dict[str, Any]) -> bool:
     backend = str(data.get("infer_job_backend", "")).strip().lower()
     if backend and backend != "hot_infer":
         return False
-    return _infer_public_state(data) in {"queued", "running", "submitted"}
+    # Do not query the hot-infer service here: reference counting must stay
+    # side-effect free or peer workflows can reclaim a shared service early.
+    return True
 
 
 def _planned_hot_infer_service_key(workflow_params: dict[str, Any]) -> str | None:
@@ -2481,6 +2603,12 @@ def _rebuild_running_counters_from_queues() -> dict[str, int]:
     infer_count = 0
     for data in _load_queue_payloads(QUEUE_INFER_WAITING).values():
         if not data.get("infer_job_id"):
+            continue
+        backend = str(data.get("infer_job_backend", "")).strip().lower()
+        if backend == "hot_infer" or (
+            not backend and isinstance(data.get("hot_infer_service"), dict) and data["hot_infer_service"].get("service_id")
+        ):
+            infer_count += 1
             continue
         state = _infer_public_state(data)
         if state in {"queued", "running", "submitted"}:

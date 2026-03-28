@@ -288,6 +288,10 @@ def _submission_case_rows(payload: dict[str, Any]) -> list[dict[str, str]]:
         return []
 
     include_temp = any(isinstance(item, dict) and item.get("md_temperature") is not None for item in cases)
+    include_snapshot = any(
+        isinstance(item, dict) and (item.get("md_snapshot_label") is not None or item.get("md_snapshot_index") is not None)
+        for item in cases
+    )
     rows: list[dict[str, str]] = []
     for case in cases:
         if not isinstance(case, dict):
@@ -303,14 +307,21 @@ def _submission_case_rows(payload: dict[str, Any]) -> list[dict[str, str]]:
             "NOTE": _workflow_note(details),
         }
         if include_temp:
+            base_row = dict(row)
             row = {
-                "CASE_ID": row["CASE_ID"],
+                "CASE_ID": base_row["CASE_ID"],
                 "TEMP": _format_temperature(case.get("md_temperature")),
-                "JOB_ID": row["JOB_ID"],
-                "STATE": row["STATE"],
-                "STAGE": row["STAGE"],
-                "NOTE": row["NOTE"],
             }
+            if include_snapshot:
+                row["SNAPSHOT"] = str(case.get("md_snapshot_label") or case.get("md_snapshot_index") or "")
+            row.update(
+                {
+                    "JOB_ID": base_row["JOB_ID"],
+                    "STATE": base_row["STATE"],
+                    "STAGE": base_row["STAGE"],
+                    "NOTE": base_row["NOTE"],
+                }
+            )
         rows.append(row)
     return rows
 
@@ -424,14 +435,21 @@ def _format_md_summary(md_meta: dict[str, Any]) -> str:
         return ""
     if md_meta.get("applied"):
         generated = md_meta.get("generated_cases")
+        temperature_count = md_meta.get("temperature_count")
+        snapshot_count = md_meta.get("snapshot_count")
         temp_min = md_meta.get("temperature_min")
         temp_max = md_meta.get("temperature_max")
+        detail_parts = [f"{generated} cases"]
+        if temperature_count not in (None, ""):
+            detail_parts.append(_count_label(temperature_count, singular="temperature"))
+        if snapshot_count not in (None, ""):
+            detail_parts.append(f"{snapshot_count} snapshots/temperature")
         if temp_min is not None and temp_max is not None:
             return (
-                f"applied, {generated} cases, "
+                f"applied, {', '.join(detail_parts)}, "
                 f"{_format_temperature(temp_min)} -> {_format_temperature(temp_max)}"
             )
-        return f"applied, {generated} cases"
+        return f"applied, {', '.join(detail_parts)}"
     skipped = md_meta.get("skipped_reason")
     if skipped not in (None, ""):
         return f"requested, skipped ({skipped})"
@@ -448,6 +466,15 @@ def _format_temperature(value: Any) -> str:
     if numeric.is_integer():
         return f"{int(numeric)}K"
     return f"{numeric:g}K"
+
+
+def _count_label(value: Any, *, singular: str) -> str:
+    try:
+        count = int(value)
+    except Exception:
+        return f"{value} {singular}s"
+    suffix = "" if count == 1 else "s"
+    return f"{count} {singular}{suffix}"
 
 
 def _format_state(value: Any) -> str:

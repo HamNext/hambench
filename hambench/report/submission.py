@@ -290,7 +290,26 @@ def _extract_md_info(
     info: dict[str, Any] = {}
     if case_entry.get("md_temperature") is not None:
         info["temperature"] = case_entry.get("md_temperature")
-    for key in ("temperature", "temperature_label", "temperature_index", "seed", "timestep_fs", "run_steps", "duration_sec"):
+    for key, source_key in (
+        ("temperature_label", "md_temperature_label"),
+        ("snapshot_index", "md_snapshot_index"),
+        ("snapshot_label", "md_snapshot_label"),
+    ):
+        if case_entry.get(source_key) is not None:
+            info[key] = case_entry.get(source_key)
+    for key in (
+        "temperature",
+        "temperature_label",
+        "temperature_index",
+        "seed",
+        "timestep_fs",
+        "warmup_steps",
+        "snapshot_interval_steps",
+        "snapshot_count",
+        "snapshot_index",
+        "snapshot_label",
+        "duration_sec",
+    ):
         if md_result.get(key) is not None:
             info[key] = md_result.get(key)
     if md_result.get("potential_name") is not None:
@@ -317,18 +336,32 @@ def _build_md_summary(
         for case in case_reports
         if _mapping(case.get("molecular_dynamics")).get("temperature") is not None
     ]
+    unique_temperatures = sorted(set(temperatures))
     summary: dict[str, Any] = {
         "requested": requested,
         "applied": applied,
     }
-    for key in ("generated_cases", "temperature_count", "temperature_min", "temperature_max", "timestep_fs", "run_steps", "potential", "skipped_reason", "source_case_id", "source_path"):
+    for key in (
+        "generated_cases",
+        "temperature_count",
+        "temperature_min",
+        "temperature_max",
+        "timestep_fs",
+        "warmup_steps",
+        "snapshot_interval_steps",
+        "snapshot_count",
+        "potential",
+        "skipped_reason",
+        "source_case_id",
+        "source_path",
+    ):
         if md_meta.get(key) is not None:
             summary[key] = md_meta.get(key)
     if temperatures:
         summary.setdefault("generated_cases", len(temperatures))
-        summary.setdefault("temperature_count", len(temperatures))
-        summary.setdefault("temperature_min", min(temperatures))
-        summary.setdefault("temperature_max", max(temperatures))
+        summary.setdefault("temperature_count", len(unique_temperatures))
+        summary.setdefault("temperature_min", min(unique_temperatures))
+        summary.setdefault("temperature_max", max(unique_temperatures))
     return summary
 
 

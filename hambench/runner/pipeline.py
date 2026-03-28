@@ -20,9 +20,11 @@ from ..md import (
     DEFAULT_MD_LAMMPS_EXEC,
     DEFAULT_MD_POTENTIAL_MODEL,
     DEFAULT_MD_PYTHONPATH,
-    DEFAULT_MD_RUN_STEPS,
+    DEFAULT_MD_SNAPSHOT_COUNT,
+    DEFAULT_MD_SNAPSHOT_INTERVAL_STEPS,
     DEFAULT_MD_SEED_BASE,
     DEFAULT_MD_TIMESTEP_FS,
+    DEFAULT_MD_WARMUP_STEPS,
 )
 from .prepare import dump_json
 
@@ -54,7 +56,9 @@ class WorkflowConfig:
     molecular_dynamics: bool = False
     md_temperature_values: list[float | str] | None = None
     md_timestep_fs: float = DEFAULT_MD_TIMESTEP_FS
-    md_run_steps: int = DEFAULT_MD_RUN_STEPS
+    md_warmup_steps: int = DEFAULT_MD_WARMUP_STEPS
+    md_snapshot_interval_steps: int = DEFAULT_MD_SNAPSHOT_INTERVAL_STEPS
+    md_snapshot_count: int = DEFAULT_MD_SNAPSHOT_COUNT
     md_seed_base: int = DEFAULT_MD_SEED_BASE
     md_lammps_exec: Path | None = DEFAULT_MD_LAMMPS_EXEC
     md_potential_model: Path | None = DEFAULT_MD_POTENTIAL_MODEL
@@ -474,6 +478,44 @@ def _write_band_comparison_plot(*, predicted_band_dir: Path, dft_band_dir: Path,
     return out_path
 
 
+def _write_band_overlay_plot(*, predicted_band_dir: Path, dft_band_dir: Path, out_path: Path) -> Path:
+    """Write a single-axis overlay plot comparing HamNext and DFT band structures."""
+    pred = _load_band_plot_payload(predicted_band_dir)
+    dft = _load_band_plot_payload(dft_band_dir)
+
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        from matplotlib import pyplot as plt
+    except Exception as exc:  # pragma: no cover - environment dependent
+        raise RuntimeError("matplotlib is required to generate band comparison plots") from exc
+
+    y_limits = _compute_band_comparison_limits(pred, dft)
+
+    fig, ax = plt.subplots(1, 1, figsize=(7.2, 4.6), constrained_layout=True)
+    _plot_band_lines(ax, pred, color="tab:blue", linestyle="-", label="HamNext", linewidth=1.0, alpha=0.95)
+    _plot_band_lines(ax, dft, color="tab:orange", linestyle="--", label="DFT", linewidth=1.0, alpha=0.9)
+    ax.axhline(0.0, color="black", linestyle="--", linewidth=0.8)
+    ax.set_ylim(*y_limits)
+    ax.set_ylabel(r"E - E$_F$ (eV)")
+    ax.set_xlabel("High Symmetry Points")
+    _apply_band_axis_ticks(ax, pred, fallback=dft)
+
+    pred_gap = pred.get("band_gap")
+    dft_gap = dft.get("band_gap")
+    if pred_gap is not None and dft_gap is not None:
+        ax.set_title(f"HamNext vs DFT\nGap(HamNext) = {float(pred_gap):.4f} eV, Gap(DFT) = {float(dft_gap):.4f} eV")
+    else:
+        ax.set_title("HamNext vs DFT")
+    ax.legend(loc="best", frameon=False)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+    return out_path
+
+
 def _compare_with_dft_berry_curvature(
     *,
     predicted_berry_dir: Path,
@@ -828,24 +870,63 @@ def _parse_band_info(path: Path) -> dict[str, float]:
     return out
 
 
-def _plot_band_panel(ax: Any, payload: dict[str, Any], *, title: str) -> None:
+def _plot_band_lines(
+    ax: Any,
+    payload: dict[str, Any],
+    *,
+    color: str,
+    linewidth: float,
+    linestyle: str = "-",
+    alpha: float = 1.0,
+    label: str | None = None,
+) -> None:
+    """Render one band payload onto an existing axis."""
     x_coor = np.asarray(payload["x_coor"], dtype=np.float64)
     bands = np.asarray(payload["bands_shifted"], dtype=np.float64)
-    for segment in payload["segments"]:
+    for segment_index, segment in enumerate(payload["segments"]):
         seg = np.asarray(segment, dtype=np.int64)
-        ax.plot(x_coor[seg], bands[seg, :], color="tab:blue", linewidth=0.9)
+        for band_index in range(int(bands.shape[1])):
+            ax.plot(
+                x_coor[seg],
+                bands[seg, band_index],
+                color=color,
+                linewidth=linewidth,
+                linestyle=linestyle,
+                alpha=alpha,
+                label=label if (segment_index == 0 and band_index == 0) else None,
+            )
 
-    ax.axhline(0.0, color="black", linestyle="--", linewidth=0.8)
-    label_x = np.asarray(payload["label_x"], dtype=np.float64)
-    labels = [str(label) for label in payload["labels"]]
+
+def _apply_band_axis_ticks(ax: Any, primary: dict[str, Any], *, fallback: dict[str, Any] | None = None) -> None:
+    """Apply high-symmetry labels if available, otherwise fall back to the raw x-range."""
+    label_x = np.asarray(primary["label_x"], dtype=np.float64)
+    labels = [str(label) for label in primary["labels"]]
+    if label_x.size == 0 and fallback is not None:
+        label_x = np.asarray(fallback["label_x"], dtype=np.float64)
+        labels = [str(label) for label in fallback["labels"]]
+
     if label_x.size > 0:
         for x_val in label_x:
             ax.axvline(float(x_val), color="grey", alpha=0.5, linewidth=0.8, linestyle="--")
         ax.set_xticks(label_x)
         ax.set_xticklabels(labels)
         ax.set_xlim(float(label_x[0]), float(label_x[-1]))
-    else:
-        ax.set_xlim(float(x_coor[0]), float(x_coor[-1]))
+        return
+
+    x_primary = np.asarray(primary["x_coor"], dtype=np.float64)
+    x_all = [x_primary]
+    if fallback is not None:
+        x_all.append(np.asarray(fallback["x_coor"], dtype=np.float64))
+    x_min = min(float(np.min(values)) for values in x_all)
+    x_max = max(float(np.max(values)) for values in x_all)
+    ax.set_xlim(x_min, x_max)
+
+
+def _plot_band_panel(ax: Any, payload: dict[str, Any], *, title: str) -> None:
+    _plot_band_lines(ax, payload, color="tab:blue", linewidth=0.9)
+
+    ax.axhline(0.0, color="black", linestyle="--", linewidth=0.8)
+    _apply_band_axis_ticks(ax, payload)
 
     band_gap = payload.get("band_gap")
     if band_gap is None:

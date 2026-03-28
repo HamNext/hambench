@@ -7,6 +7,7 @@ job can be serialized to disk, launched elsewhere, and reconstructed safely.
 """
 
 import json
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -21,10 +22,16 @@ from ..md import (
     DEFAULT_MD_LAMMPS_EXEC,
     DEFAULT_MD_POTENTIAL_MODEL,
     DEFAULT_MD_PYTHONPATH,
-    DEFAULT_MD_RUN_STEPS,
+    DEFAULT_MD_SNAPSHOT_COUNT,
+    DEFAULT_MD_SNAPSHOT_INTERVAL_STEPS,
     DEFAULT_MD_SEED_BASE,
     DEFAULT_MD_TIMESTEP_FS,
+    DEFAULT_MD_WARMUP_STEPS,
+    MD_FAILURE_FILENAME,
+    MD_REPORT_FILENAME,
     MDConfig,
+    build_md_case_result,
+    load_md_report,
     normalize_md_keys,
     run_md_simulation,
 )
@@ -36,6 +43,7 @@ from ..runner.pipeline import (
     _resolve_openmx_ncpus,
     _save_reference_hamiltonian,
     _write_band_comparison_plot,
+    _write_band_overlay_plot,
 )
 from ..runner.prepare import (
     CaseInput,
@@ -171,18 +179,17 @@ def _run_md_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Path) -> di
         field="structure_path",
     )
     output_dir = _resolve_optional_path(section.get("output_dir"), base_dir=base_dir, default=job_dir / "artifacts")
-    _prepare_output_dir(
-        output_dir,
-        protected_paths=[structure_path],
-        clean_output=section.get("clean_output"),
-    )
 
     config = MDConfig(
         temperature=float(section["md_temperature"]),
         temperature_index=int(section.get("md_temperature_index", 0)),
         seed=int(section.get("md_seed", section.get("md_seed_base", DEFAULT_MD_SEED_BASE))),
         timestep_fs=float(section.get("md_timestep_fs", DEFAULT_MD_TIMESTEP_FS)),
-        run_steps=int(section.get("md_run_steps", DEFAULT_MD_RUN_STEPS)),
+        warmup_steps=int(section.get("md_warmup_steps", DEFAULT_MD_WARMUP_STEPS)),
+        snapshot_interval_steps=int(
+            section.get("md_snapshot_interval_steps", DEFAULT_MD_SNAPSHOT_INTERVAL_STEPS)
+        ),
+        snapshot_count=int(section.get("md_snapshot_count", DEFAULT_MD_SNAPSHOT_COUNT)),
         lammps_exec=_resolve_optional_path(section.get("md_lammps_exec"), base_dir=base_dir, default=None)
         or DEFAULT_MD_LAMMPS_EXEC,
         potential_model_path=_resolve_optional_path(
@@ -198,13 +205,18 @@ def _run_md_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Path) -> di
             else DEFAULT_MD_PYTHONPATH
         ),
     )
-    result = run_md_simulation(
+    case_id = str(section.get("case_id") or structure_path.stem or "case")
+    shared_report = _ensure_md_sampling_report(
         structure_path=structure_path,
         output_dir=output_dir,
         config=config,
+        clean_output=section.get("clean_output"),
     )
-    result["case_id"] = str(section.get("case_id") or structure_path.stem or "case")
-    return result
+    return build_md_case_result(
+        shared_report,
+        snapshot_index=int(section.get("md_snapshot_index", 0)),
+        case_id=case_id,
+    )
 
 
 def _run_postprocess_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Path) -> dict[str, Any]:
@@ -306,9 +318,15 @@ def _run_postprocess_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Pa
                     band_compare_path = _write_band_comparison_plot(
                         predicted_band_dir=Path(predicted_band_dir),
                         dft_band_dir=Path(dft_band_dir),
-                        out_path=band_compare_dir / "band_comparison.pdf",
+                        out_path=band_compare_dir / "band_comparison.png",
+                    )
+                    band_overlay_path = _write_band_overlay_plot(
+                        predicted_band_dir=Path(predicted_band_dir),
+                        dft_band_dir=Path(dft_band_dir),
+                        out_path=band_compare_dir / "band_overlay.png",
                     )
                     artifacts["band_comparison_plot"] = str(band_compare_path.resolve())
+                    artifacts["band_overlay_plot"] = str(band_overlay_path.resolve())
 
                 predicted_berry_dir = result.outputs.get("berry")
                 dft_berry_dir = dft_result.outputs.get("berry")
@@ -520,6 +538,59 @@ def _prepare_output_dir(
     output_dir.mkdir(parents=True, exist_ok=True)
 
 
+def _ensure_md_sampling_report(
+    *,
+    structure_path: Path,
+    output_dir: Path,
+    config: MDConfig,
+    clean_output: Any,
+) -> dict[str, Any]:
+    """Materialize one shared temperature trajectory and return its report."""
+    report_path = output_dir / MD_REPORT_FILENAME
+    failure_path = output_dir / MD_FAILURE_FILENAME
+    lock_dir = output_dir.parent / f".{output_dir.name}.lock"
+
+    while True:
+        report = _try_load_md_report(report_path)
+        if report is not None:
+            return report
+        if failure_path.exists():
+            raise RuntimeError(_read_md_failure_message(failure_path))
+        try:
+            lock_dir.mkdir(parents=True, exist_ok=False)
+            break
+        except FileExistsError:
+            if _md_lock_is_stale(lock_dir):
+                _release_md_lock(lock_dir)
+                continue
+            time.sleep(2.0)
+
+    try:
+        _prepare_output_dir(
+            output_dir,
+            protected_paths=[structure_path],
+            clean_output=clean_output,
+        )
+        if failure_path.exists():
+            failure_path.unlink()
+        return run_md_simulation(
+            structure_path=structure_path,
+            output_dir=output_dir,
+            config=config,
+        )
+    except Exception as exc:
+        _write_json_payload(
+            failure_path,
+            {
+                "error": str(exc),
+                "traceback": traceback.format_exc(),
+            },
+        )
+        raise
+    finally:
+        _release_md_lock(lock_dir)
+
+
 def _normalize_mapping(payload: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in payload.items():
@@ -573,3 +644,47 @@ def _resolve_path_list(value: Any, *, base_dir: Path, field: str) -> list[Path]:
     for item in value:
         out.append(_resolve_required_path(item, base_dir=base_dir, field=field))
     return out
+
+
+def _try_load_md_report(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        return load_md_report(path)
+    except Exception:
+        return None
+
+
+def _read_md_failure_message(path: Path) -> str:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return f"shared md trajectory failed: {path}"
+    message = str(payload.get("error") or f"shared md trajectory failed: {path}")
+    if payload.get("traceback"):
+        return f"{message}\n{payload['traceback']}"
+    return message
+
+
+def _md_lock_is_stale(path: Path, *, stale_after_sec: float = 86400.0) -> bool:
+    try:
+        age = time.time() - path.stat().st_mtime
+    except FileNotFoundError:
+        return False
+    return age >= float(stale_after_sec)
+
+
+def _release_md_lock(path: Path) -> None:
+    try:
+        path.rmdir()
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+
+
+def _write_json_payload(path: Path, payload: dict[str, Any]) -> None:
+    temp_path = path.with_suffix(f"{path.suffix}.tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp_path.replace(path)

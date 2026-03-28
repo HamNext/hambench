@@ -13,6 +13,8 @@ from hambench.runner.pipeline import (
     _aggregate_dft_hamiltonian_metrics,
     _compare_with_dft_hamiltonian,
     _write_band_comparison_plot,
+    _write_band_overlay_plot,
+    _plot_band_lines,
 )
 
 
@@ -133,6 +135,8 @@ def test_write_run_report_includes_dft_hamiltonian_section(tmp_path: Path) -> No
                     "dft_berry_comparison_npz": "berry_compare.npz",
                     "berry_heatmap_plot": "berry_heatmaps.png",
                     "hamkit_dft_berry": "Out/Berry_Curvature",
+                    "band_comparison_plot": "band_comparison.png",
+                    "band_overlay_plot": "band_overlay.png",
                 },
                 "metrics": {
                     "dft_hamiltonian": {
@@ -166,6 +170,8 @@ def test_write_run_report_includes_dft_hamiltonian_section(tmp_path: Path) -> No
     assert "- hamiltonian_heatmap_plot: `hamiltonian_heatmaps.png`" in markdown
     assert "- hamiltonian_scatter_plot: `hamiltonian_scatter.png`" in markdown
     assert "- berry_heatmap_plot: `berry_heatmaps.png`" in markdown
+    assert "- band_comparison_plot: `band_comparison.png`" in markdown
+    assert "- band_overlay_plot: `band_overlay.png`" in markdown
     assert "- dft_berry_compare: `berry_compare.json`" in markdown
     assert "- dft_berry_compare_npz: `berry_compare.npz`" in markdown
 
@@ -270,10 +276,50 @@ def test_write_band_comparison_plot(tmp_path: Path) -> None:
     out_path = _write_band_comparison_plot(
         predicted_band_dir=pred_dir,
         dft_band_dir=dft_dir,
-        out_path=tmp_path / "compare" / "band_comparison.pdf",
+        out_path=tmp_path / "compare" / "band_comparison.png",
     )
 
     assert out_path.exists()
+    assert out_path.suffix == ".png"
+
+    overlay_path = _write_band_overlay_plot(
+        predicted_band_dir=pred_dir,
+        dft_band_dir=dft_dir,
+        out_path=tmp_path / "compare" / "band_overlay.png",
+    )
+
+    assert overlay_path.exists()
+    assert overlay_path.suffix == ".png"
+
+
+def test_plot_band_lines_only_labels_once_and_preserves_linestyle() -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
+
+    payload = {
+        "x_coor": np.array([0.0, 0.5, 1.0], dtype=np.float64),
+        "bands_shifted": np.array(
+            [
+                [-0.3, 0.7],
+                [-0.2, 0.8],
+                [-0.1, 0.9],
+            ],
+            dtype=np.float64,
+        ),
+        "segments": [np.array([0, 1, 2], dtype=np.int64)],
+    }
+
+    fig, ax = plt.subplots()
+    _plot_band_lines(ax, payload, color="tab:blue", linestyle="-", linewidth=1.0, label="HamNext")
+    _plot_band_lines(ax, payload, color="tab:orange", linestyle="--", linewidth=1.0, label="DFT")
+
+    handles, labels = ax.get_legend_handles_labels()
+    assert labels == ["HamNext", "DFT"]
+    assert handles[0].get_linestyle() == "-"
+    assert handles[1].get_linestyle() == "--"
+    plt.close(fig)
 
 
 def test_compute_band_comparison_limits_ignores_high_energy_outlier() -> None:

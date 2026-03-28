@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """Runtime helpers for executing one MD expansion job with LAMMPS+MACE."""
 
+import json
 import os
 import shlex
 import subprocess
@@ -20,10 +21,16 @@ from .spec import (
     DEFAULT_MD_POTENTIAL_MODEL,
     DEFAULT_MD_POTENTIAL_NAME,
     DEFAULT_MD_PYTHONPATH,
-    DEFAULT_MD_RUN_STEPS,
+    DEFAULT_MD_SNAPSHOT_COUNT,
+    DEFAULT_MD_SNAPSHOT_INTERVAL_STEPS,
     DEFAULT_MD_TIMESTEP_FS,
+    DEFAULT_MD_WARMUP_STEPS,
+    format_snapshot_label,
     format_temperature_label,
 )
+
+MD_REPORT_FILENAME = "md_report.json"
+MD_FAILURE_FILENAME = "md_failed.json"
 
 @dataclass(frozen=True)
 class MDConfig:
@@ -33,7 +40,9 @@ class MDConfig:
     temperature_index: int
     seed: int
     timestep_fs: float = DEFAULT_MD_TIMESTEP_FS
-    run_steps: int = DEFAULT_MD_RUN_STEPS
+    warmup_steps: int = DEFAULT_MD_WARMUP_STEPS
+    snapshot_interval_steps: int = DEFAULT_MD_SNAPSHOT_INTERVAL_STEPS
+    snapshot_count: int = DEFAULT_MD_SNAPSHOT_COUNT
     lammps_exec: Path = DEFAULT_MD_LAMMPS_EXEC
     potential_model_path: Path = DEFAULT_MD_POTENTIAL_MODEL
     activate_command: str = DEFAULT_MD_ACTIVATE_COMMAND
@@ -124,18 +133,14 @@ def run_md_simulation(
     output_dir: Path,
     config: MDConfig,
 ) -> dict[str, Any]:
-    """Run one MD simulation and return the generated-structure metadata.
-
-    The returned structure is the only artifact fed back into the unified
-    workflow; the rest of the files mainly exist for debugging failed jobs.
-    """
+    """Run one temperature trajectory and return all sampled MD snapshots."""
     from ase import Atoms  # type: ignore[import-not-found]
     from ase.data import atomic_numbers  # type: ignore[import-not-found]
     from ase.io.lammpsdata import read_lammps_data, write_lammps_data  # type: ignore[import-not-found]
     from pymatgen.core import Structure  # type: ignore[import-not-found]
     from pymatgen.io.vasp import Poscar  # type: ignore[import-not-found]
 
-    from ..runner.prepare import _load_pymatgen_structure_any, dump_json
+    from ..runner.prepare import _load_pymatgen_structure_any
 
     structure_path = structure_path.expanduser().resolve()
     output_dir = output_dir.expanduser().resolve()
@@ -147,6 +152,14 @@ def run_md_simulation(
         raise FileNotFoundError(f"md lammps executable not found: {config.lammps_exec}")
     if not config.potential_model_path.exists():
         raise FileNotFoundError(f"md potential model not found: {config.potential_model_path}")
+    if int(config.warmup_steps) < 0:
+        raise ValueError(f"md warmup_steps must be >= 0, got: {config.warmup_steps}")
+    if int(config.snapshot_interval_steps) <= 0:
+        raise ValueError(
+            f"md snapshot_interval_steps must be > 0, got: {config.snapshot_interval_steps}"
+        )
+    if int(config.snapshot_count) <= 0:
+        raise ValueError(f"md snapshot_count must be > 0, got: {config.snapshot_count}")
     potential_metadata = _load_potential_metadata(
         str(config.potential_model_path.resolve()),
         config.pythonpath,
@@ -165,9 +178,26 @@ def run_md_simulation(
     log_path = output_dir / "lammps.log"
     stdout_path = output_dir / "lammps.stdout"
     stderr_path = output_dir / "lammps.stderr"
-    final_data_path = output_dir / "final.data"
-    final_structure_path = output_dir / "POSCAR"
-    report_path = output_dir / "md_report.json"
+    report_path = output_dir / MD_REPORT_FILENAME
+    snapshots_root = output_dir / "snapshots"
+    snapshot_entries: list[dict[str, Any]] = []
+    snapshot_data_paths: list[Path] = []
+    for snapshot_index in range(int(config.snapshot_count)):
+        snapshot_label = format_snapshot_label(snapshot_index, snapshot_count=int(config.snapshot_count))
+        snapshot_dir = snapshots_root / snapshot_label
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
+        final_data_path = snapshot_dir / "final.data"
+        final_structure_path = snapshot_dir / "POSCAR"
+        snapshot_data_paths.append(final_data_path)
+        snapshot_entries.append(
+            {
+                "snapshot_index": int(snapshot_index),
+                "snapshot_label": snapshot_label,
+                "data_path": str(final_data_path.resolve()),
+                "structure_path": str(final_structure_path.resolve()),
+                "output_dir": str(snapshot_dir.resolve()),
+            }
+        )
 
     with data_path.open("w", encoding="utf-8") as fh:
         write_lammps_data(
@@ -182,12 +212,13 @@ def run_md_simulation(
     input_path.write_text(
         _render_lammps_input(
             data_path=data_path,
-            final_data_path=final_data_path,
+            snapshot_data_paths=snapshot_data_paths,
             potential_model_path=config.potential_model_path,
             temperature=config.temperature,
             seed=config.seed,
             timestep_fs=config.timestep_fs,
-            run_steps=config.run_steps,
+            warmup_steps=config.warmup_steps,
+            snapshot_interval_steps=config.snapshot_interval_steps,
             species_order=unique_species,
             cutoff_distance=float(potential_metadata["cutoff_distance"]),
             neighbor_skin=float(potential_metadata["neighbor_skin"]),
@@ -228,24 +259,27 @@ def run_md_simulation(
             "lammps md failed "
             f"(returncode={process.returncode}, stdout={stdout_path}, stderr={stderr_path}, log={log_path})"
         )
-    if not final_data_path.exists():
-        raise RuntimeError(f"lammps md finished without final data file: {final_data_path}")
 
     z_of_type = {index + 1: atomic_numbers[symbol] for index, symbol in enumerate(unique_species)}
-    final_atoms = read_lammps_data(
-        str(final_data_path),
-        Z_of_type=z_of_type,
-        sort_by_id=True,
-        units="metal",
-        atom_style="atomic",
-    )
-    final_structure = Structure(
-        lattice=np.asarray(final_atoms.cell.array, dtype=np.float64),
-        species=final_atoms.get_chemical_symbols(),
-        coords=np.asarray(final_atoms.positions, dtype=np.float64),
-        coords_are_cartesian=True,
-    )
-    Poscar(final_structure).write_file(str(final_structure_path))
+    for snapshot in snapshot_entries:
+        final_data_path = Path(str(snapshot["data_path"])).expanduser().resolve()
+        final_structure_path = Path(str(snapshot["structure_path"])).expanduser().resolve()
+        if not final_data_path.exists():
+            raise RuntimeError(f"lammps md finished without snapshot data file: {final_data_path}")
+        final_atoms = read_lammps_data(
+            str(final_data_path),
+            Z_of_type=z_of_type,
+            sort_by_id=True,
+            units="metal",
+            atom_style="atomic",
+        )
+        final_structure = Structure(
+            lattice=np.asarray(final_atoms.cell.array, dtype=np.float64),
+            species=final_atoms.get_chemical_symbols(),
+            coords=np.asarray(final_atoms.positions, dtype=np.float64),
+            coords_are_cartesian=True,
+        )
+        Poscar(final_structure).write_file(str(final_structure_path))
 
     report = {
         "temperature": float(config.temperature),
@@ -253,12 +287,14 @@ def run_md_simulation(
         "temperature_label": format_temperature_label(config.temperature),
         "seed": int(config.seed),
         "timestep_fs": float(config.timestep_fs),
-        "run_steps": int(config.run_steps),
+        "warmup_steps": int(config.warmup_steps),
+        "snapshot_interval_steps": int(config.snapshot_interval_steps),
+        "snapshot_count": int(config.snapshot_count),
         "duration_sec": duration_sec,
         "potential_name": config.potential_name,
         "potential_model_path": str(config.potential_model_path.resolve()),
-        "structure_path": str(final_structure_path.resolve()),
         "output_dir": str(output_dir.resolve()),
+        "snapshots": snapshot_entries,
         "artifacts": {
             "md_input_structure": str(structure_path.resolve()),
             "md_lammps_data": str(data_path.resolve()),
@@ -266,14 +302,87 @@ def run_md_simulation(
             "md_lammps_log": str(log_path.resolve()),
             "md_stdout": str(stdout_path.resolve()),
             "md_stderr": str(stderr_path.resolve()),
-            "md_final_data": str(final_data_path.resolve()),
-            "md_structure": str(final_structure_path.resolve()),
+            "md_snapshots_dir": str(snapshots_root.resolve()),
+            "md_report": str(report_path.resolve()),
         },
     }
-    dump_json(report_path, report)
-    report["artifacts"]["md_report"] = str(report_path.resolve())
-    dump_json(report_path, report)
+    _write_json_payload(report_path, report)
     return report
+
+
+def load_md_report(report_path: Path) -> dict[str, Any]:
+    """Load one shared MD report written by ``run_md_simulation``."""
+    return dict(json.loads(report_path.read_text(encoding="utf-8")))
+
+
+def build_md_case_result(
+    report: Mapping[str, Any],
+    *,
+    snapshot_index: int,
+    case_id: str,
+) -> dict[str, Any]:
+    """Project a shared MD report onto one workflow-specific snapshot result."""
+    snapshots_raw = report.get("snapshots")
+    if not isinstance(snapshots_raw, Sequence) or not snapshots_raw:
+        raise ValueError("md report does not contain any snapshots")
+
+    selected: Mapping[str, Any] | None = None
+    for item in snapshots_raw:
+        if not isinstance(item, Mapping):
+            continue
+        if int(item.get("snapshot_index", -1)) == int(snapshot_index):
+            selected = item
+            break
+    if selected is None:
+        raise ValueError(
+            f"md report missing snapshot_index={snapshot_index}; available={len(snapshots_raw)}"
+        )
+
+    artifacts = dict(report.get("artifacts") or {})
+    output_dir = report.get("output_dir")
+    if output_dir not in (None, ""):
+        artifacts.setdefault("md_report", str(Path(str(output_dir)).expanduser().resolve() / MD_REPORT_FILENAME))
+    if selected.get("data_path") is not None:
+        artifacts["md_snapshot_data"] = str(selected.get("data_path"))
+    if selected.get("structure_path") is not None:
+        artifacts["md_structure"] = str(selected.get("structure_path"))
+    if selected.get("output_dir") is not None:
+        artifacts["md_snapshot_dir"] = str(selected.get("output_dir"))
+
+    result: dict[str, Any] = {
+        "case_id": str(case_id),
+        "structure_path": str(selected.get("structure_path") or ""),
+        "snapshot_index": int(selected.get("snapshot_index", snapshot_index)),
+        "snapshot_label": str(
+            selected.get("snapshot_label")
+            or format_snapshot_label(snapshot_index, snapshot_count=int(report.get("snapshot_count", 1) or 1))
+        ),
+        "artifacts": artifacts,
+    }
+    for key in (
+        "temperature",
+        "temperature_index",
+        "temperature_label",
+        "seed",
+        "timestep_fs",
+        "warmup_steps",
+        "snapshot_interval_steps",
+        "snapshot_count",
+        "duration_sec",
+        "potential_name",
+        "potential_model_path",
+        "output_dir",
+    ):
+        if report.get(key) is not None:
+            result[key] = report.get(key)
+    return result
+
+
+def _write_json_payload(path: Path, payload: Mapping[str, Any]) -> None:
+    temp_path = path.with_suffix(f"{path.suffix}.tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path.write_text(json.dumps(dict(payload), ensure_ascii=False, indent=2), encoding="utf-8")
+    temp_path.replace(path)
 
 
 def _build_lammps_env(
@@ -305,12 +414,13 @@ def _build_lammps_env(
 def _render_lammps_input(
     *,
     data_path: Path,
-    final_data_path: Path,
+    snapshot_data_paths: Sequence[Path],
     potential_model_path: Path,
     temperature: float,
     seed: int,
     timestep_fs: float,
-    run_steps: int,
+    warmup_steps: int,
+    snapshot_interval_steps: int,
     species_order: Sequence[str],
     cutoff_distance: float,
     neighbor_skin: float,
@@ -318,39 +428,46 @@ def _render_lammps_input(
 ) -> str:
     timestep_ps = float(timestep_fs) / 1000.0
     thermostat_damp_ps = max(0.1, timestep_ps * 100.0)
-    thermo_interval = max(1, min(100, int(run_steps)))
+    total_steps = int(warmup_steps) + int(snapshot_interval_steps) * len(snapshot_data_paths)
+    thermo_interval = max(1, min(100, total_steps))
     elements = " ".join(species_order)
-    return "\n".join(
+    lines = [
+        "units           metal",
+        "atom_style      atomic",
+        "boundary        p p p",
+        "newton          on",
+        "",
+        f"read_data       {data_path.name}",
+        "",
+        f"neighbor        {float(neighbor_skin):.6f} bin",
+        "neigh_modify    every 1 delay 0 check yes",
+        f"comm_modify     cutoff {float(communication_cutoff):.6f}",
+        "",
+        f"pair_style      mliap unified {potential_model_path} 1",
+        f"pair_coeff      * * {elements}",
+        "",
+        "thermo_style    custom step atoms temp pe etotal press",
+        f"thermo          {thermo_interval}",
+        "thermo_modify   flush yes",
+        "",
+        f"velocity        all create {float(temperature):.6f} {int(seed)} mom yes rot yes dist gaussian",
+        f"fix             md all nvt temp {float(temperature):.6f} {float(temperature):.6f} {thermostat_damp_ps:.6f}",
+        f"timestep        {timestep_ps:.6f}",
+    ]
+    if int(warmup_steps) > 0:
+        lines.append(f"run             {int(warmup_steps)}")
+    for snapshot_data_path in snapshot_data_paths:
+        lines.append(f"run             {int(snapshot_interval_steps)}")
+        lines.append(f"write_data      {snapshot_data_path.as_posix()}")
+    lines.extend(
         [
-            "units           metal",
-            "atom_style      atomic",
-            "boundary        p p p",
-            "newton          on",
-            "",
-            f"read_data       {data_path.name}",
-            "",
-            f"neighbor        {float(neighbor_skin):.6f} bin",
-            "neigh_modify    every 1 delay 0 check yes",
-            f"comm_modify     cutoff {float(communication_cutoff):.6f}",
-            "",
-            f"pair_style      mliap unified {potential_model_path} 1",
-            f"pair_coeff      * * {elements}",
-            "",
-            "thermo_style    custom step atoms temp pe etotal press",
-            f"thermo          {thermo_interval}",
-            "thermo_modify   flush yes",
-            "",
-            f"velocity        all create {float(temperature):.6f} {int(seed)} mom yes rot yes dist gaussian",
-            f"fix             md all nvt temp {float(temperature):.6f} {float(temperature):.6f} {thermostat_damp_ps:.6f}",
-            f"timestep        {timestep_ps:.6f}",
-            f"run             {int(run_steps)}",
             "",
             "unfix           md",
-            f"write_data      {final_data_path.name}",
             f"print           \"MACE cutoff={float(cutoff_distance):.6f} comm_cutoff={float(communication_cutoff):.6f}\"",
             "",
         ]
     )
+    return "\n".join(lines)
 
 
 def _render_shell_command(

@@ -8,7 +8,7 @@ This module enforces that boundary before anything reaches the orchestrator.
 
 import os
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 
 HAMNET_ARTIFACT_SUFFIX = ".hamnet.pt"
@@ -21,6 +21,7 @@ ALLOWED_SUBMIT_CONFIG_KEYS = frozenset(
         "model",
         "nao_max",
         "out",
+        "supercell",
         "openmx_scf_max_iter",
         "openmx_ncpus",
         "molecular_dynamics",
@@ -74,6 +75,7 @@ def normalize_submit_config(
         "mode": mode,
         "structures": str(_resolve_path(config["structures"], base_dir=base_dir)),
         "out": str(_resolve_path(config["out"], base_dir=base_dir)),
+        "supercell": _normalize_supercell(config.get("supercell")),
         "molecular_dynamics": _coerce_bool(config.get("molecular_dynamics", False), field="molecular_dynamics"),
     }
 
@@ -190,6 +192,20 @@ def _coerce_int(value: Any, *, field: str, minimum: int) -> int:
     if parsed < minimum:
         raise ValueError(f"{field} must be >= {minimum}")
     return parsed
+
+
+def _normalize_supercell(value: Any) -> list[int]:
+    if value in (None, ""):
+        return [1, 1, 1]
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise ValueError("supercell must be a YAML list of exactly 3 positive integers")
+    if len(value) != 3:
+        raise ValueError(f"supercell must contain exactly 3 integers, got {len(value)}")
+    return [
+        _coerce_int(value[0], field="supercell[0]", minimum=1),
+        _coerce_int(value[1], field="supercell[1]", minimum=1),
+        _coerce_int(value[2], field="supercell[2]", minimum=1),
+    ]
 
 
 def _normalize_mode(value: Any) -> str:

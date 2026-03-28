@@ -68,7 +68,9 @@ def _to_markdown(report: dict[str, Any]) -> str:
                 f"- temperature_min: {md_summary.get('temperature_min', '')}",
                 f"- temperature_max: {md_summary.get('temperature_max', '')}",
                 f"- timestep_fs: {md_summary.get('timestep_fs', '')}",
-                f"- run_steps: {md_summary.get('run_steps', '')}",
+                f"- warmup_steps: {md_summary.get('warmup_steps', '')}",
+                f"- snapshot_interval_steps: {md_summary.get('snapshot_interval_steps', '')}",
+                f"- snapshot_count: {md_summary.get('snapshot_count', '')}",
             ]
         )
         if md_summary.get("skipped_reason"):
@@ -148,6 +150,8 @@ def _to_markdown(report: dict[str, Any]) -> str:
         case_md = case.get("molecular_dynamics", {})
         if case_md:
             lines.append(f"- md_temperature: {case_md.get('temperature', '')}")
+            if case_md.get("snapshot_label"):
+                lines.append(f"- md_snapshot: {case_md.get('snapshot_label', '')}")
             if case_md.get("structure_path"):
                 lines.append(f"- md_structure: `{case_md.get('structure_path', '')}`")
         case_warnings = case.get("warnings", [])
@@ -174,6 +178,8 @@ def _to_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- dft_berry: `{case.get('artifacts', {}).get('hamkit_dft_berry', '')}`")
         if case.get("artifacts", {}).get("band_comparison_plot"):
             lines.append(f"- band_comparison_plot: `{case.get('artifacts', {}).get('band_comparison_plot', '')}`")
+        if case.get("artifacts", {}).get("band_overlay_plot"):
+            lines.append(f"- band_overlay_plot: `{case.get('artifacts', {}).get('band_overlay_plot', '')}`")
         case_dft = case.get("metrics", {}).get("dft_hamiltonian", {})
         if case_dft.get("enabled"):
             lines.extend(

@@ -106,6 +106,7 @@ def test_stage_postprocess_job_emits_dft_comparison_outputs(tmp_path: Path, monk
     assert Path(artifacts["hamkit_dft_report"]).exists()
     assert Path(artifacts["hamkit_dft_band"]).exists()
     assert Path(artifacts["band_comparison_plot"]).exists()
+    assert Path(artifacts["band_overlay_plot"]).exists()
     assert payload["metrics"]["dft_hamiltonian"]["enabled"] is True
 
 

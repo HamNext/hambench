@@ -42,6 +42,7 @@ def test_prepare_submit_payload_resolves_whitelist_fields(tmp_path: Path) -> Non
         "structures": str((tmp_path / "POSCAR").resolve()),
         "model": str((tmp_path / "model.hamnet.pt").resolve()),
         "out": str((tmp_path / "out").resolve()),
+        "supercell": [1, 1, 1],
         "molecular_dynamics": False,
     }
 
@@ -53,6 +54,7 @@ def test_prepare_submit_payload_parses_optional_fields(tmp_path: Path) -> None:
             "structures": "POSCAR",
             "model": "model.hamnet.pt",
             "out": "out",
+            "supercell": [2, "3", 4],
             "openmx_scf_max_iter": "12",
             "openmx_ncpus": "8",
             "molecular_dynamics": "true",
@@ -62,7 +64,34 @@ def test_prepare_submit_payload_parses_optional_fields(tmp_path: Path) -> None:
 
     assert payload["openmx_scf_max_iter"] == 12
     assert payload["openmx_ncpus"] == 8
+    assert payload["supercell"] == [2, 3, 4]
     assert payload["molecular_dynamics"] is True
+
+
+@pytest.mark.parametrize(
+    "supercell,message",
+    [
+        ("2 2 2", "supercell must be a YAML list of exactly 3 positive integers"),
+        ([2, 2], "supercell must contain exactly 3 integers"),
+        ([2, 0, 2], "supercell\\[1\\] must be >= 1"),
+    ],
+)
+def test_prepare_submit_payload_rejects_invalid_supercell(
+    tmp_path: Path,
+    supercell: object,
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _prepare_submit_payload(
+            {
+                "mode": "predict",
+                "structures": "POSCAR",
+                "model": "model.hamnet.pt",
+                "out": "out",
+                "supercell": supercell,
+            },
+            base_dir=tmp_path,
+        )
 
 
 @pytest.mark.parametrize("model_name", ["model.pt", "model.pkl", "model.pickle"])
@@ -157,6 +186,7 @@ def test_cli_submit_posts_resolved_run_config(tmp_path: Path, monkeypatch, capsy
         "structures": str(poscar_path.resolve()),
         "model": str(model_path.resolve()),
         "out": str(out_dir.resolve()),
+        "supercell": [1, 1, 1],
         "molecular_dynamics": False,
     }
     files = captured["files"]
@@ -214,16 +244,25 @@ def test_cli_status_renders_submission_summary(monkeypatch, capsys) -> None:
                     "requested": True,
                     "applied": True,
                     "generated_cases": 2,
-                    "temperature_min": 250.0,
+                    "temperature_count": 1,
+                    "snapshot_count": 2,
+                    "temperature_min": 300.0,
                     "temperature_max": 300.0,
                 },
                 "cases": [
-                    {"case_id": "case_00", "workflow_id": "wf-ok", "workdir": "/tmp/out/cases/case_00"},
+                    {
+                        "case_id": "case_00",
+                        "workflow_id": "wf-ok",
+                        "workdir": "/tmp/out/cases/case_00",
+                        "md_temperature": 300.0,
+                        "md_snapshot_label": "s00",
+                    },
                     {
                         "case_id": "case_01",
                         "workflow_id": "wf-run",
                         "workdir": "/tmp/out/cases/case_01",
                         "md_temperature": 300.0,
+                        "md_snapshot_label": "s01",
                     },
                 ],
                 "workflows": [
@@ -262,8 +301,9 @@ def test_cli_status_renders_submission_summary(monkeypatch, capsys) -> None:
     assert "State: RUNNING" in output
     assert "Progress: total=2 success=1 failed=0 running=1 queued=0 interrupted=0" in output
     assert "Report: /tmp/out/report.md" in output
-    assert "MD: applied, 2 cases, 250K -> 300K" in output
+    assert "MD: applied, 2 cases, 1 temperature, 2 snapshots/temperature, 300K -> 300K" in output
     assert "CASE_ID" in output
+    assert "SNAPSHOT" in output
     assert "JOB_ID" in output
     assert "wf-run" in output
     assert "case_01" in output

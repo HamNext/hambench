@@ -28,6 +28,7 @@ python -m hambench purge
   - 提交一个 `hambench_backend` Slurm 作业
   - backend 运行在 CPU 计算节点上，节点内拉起 Redis + Celery + HTTP service
   - `start` 会先自动清理旧的运行时目录，再重新启动服务
+  - 如果更新了 Hambench 代码，尤其是公开 schema 或 orchestrator 逻辑，必须重新执行 `purge` + `start`
 - `submit --config`
   - 读取 YAML/JSON 配置
   - 将相对路径按配置文件所在目录解析为绝对路径
@@ -74,7 +75,7 @@ python -m hambench purge
 
 ## Public Submit Schema
 
-公开提交配置只接受下面 8 个 key，其他 key 一律报错：
+公开提交配置只接受下面 9 个 key，其他 key 一律报错：
 
 ```yaml
 mode: predict_or_train
@@ -82,6 +83,7 @@ structures: /abs/path/to/POSCAR_or_structure_dir
 model: /abs/path/to/model.hamnet.pt
 nao_max: 14
 out: /abs/path/to/results_dir
+supercell: [1, 1, 1]
 openmx_scf_max_iter: 100
 openmx_ncpus: 4
 molecular_dynamics: false
@@ -98,6 +100,7 @@ molecular_dynamics: false
   - `predict` 模式不能给 `nao_max`
   - `train` 模式必须在 `model` 和 `nao_max` 中二选一
 - 选填：
+  - `supercell`
   - `openmx_scf_max_iter`
   - `openmx_ncpus`
   - `molecular_dynamics`
@@ -107,6 +110,10 @@ molecular_dynamics: false
 - `mode` 只能是 `predict` 或 `train`
 - `structures` 指向单个结构文件，或包含多个结构 case 的目录
 - `model` 必须是 `.hamnet.pt`
+- `supercell`
+  - 只能是 YAML list，且必须恰好 3 个正整数，例如 `supercell: [2, 2, 2]`
+  - 默认值是 `[1, 1, 1]`
+  - 不接受字符串 `"2 2 2"`，也不接受 3x3 整数矩阵
 - `train` 模式下：
   - `nao_max` 只支持 `14`、`19`、`26`
   - `openmx_scf_max_iter` 必须大于 `0`
@@ -118,10 +125,11 @@ molecular_dynamics: false
 
 ```yaml
 mode: predict
-structures: ./examples/Si
+structures: ./examples/Si/POSCAR
 model: ./path/to/model.hamnet.pt
 out: ./results/Si_predict
 
+supercell: [1, 1, 1]
 openmx_scf_max_iter: 100
 openmx_ncpus: 4
 molecular_dynamics: false
@@ -137,6 +145,7 @@ structures: ./examples/Si_perturbed_10
 nao_max: 14
 out: ./results/Si_fresh_train_10
 
+supercell: [1, 1, 1]
 openmx_scf_max_iter: 100
 openmx_ncpus: 4
 molecular_dynamics: false
@@ -152,6 +161,7 @@ structures: ./examples/Si_perturbed_10_finetune
 model: ./results/Si_fresh_train_10/training/artifacts/best.hamnet.pt
 out: ./results/Si_finetune_10
 
+supercell: [1, 1, 1]
 openmx_scf_max_iter: 100
 openmx_ncpus: 4
 molecular_dynamics: false
@@ -165,6 +175,7 @@ molecular_dynamics: false
 
 ```text
 structure
+  -> (optional) supercell expansion
   -> (optional) md
   -> prepare(OpenMX)
   -> infer(hamnet hot-infer or stage infer)
@@ -174,9 +185,11 @@ structure
 说明：
 
 - HamBench 对外只接受结构输入
+- 如果设置了 `supercell`，会先把输入结构物化成扩胞后的有效结构
 - `prepare` 必须生成 `graph_data.npz`
 - `infer` 的模型输入来自 `prepare` 产物
 - `postprocess` 使用统一编排产物，不再保留旧的公开旁路
+- band / berry / hamkit 后处理看到的也是扩胞后的胞；对超胞而言，能带会对应超胞布里渊区
 
 ### Train
 
@@ -184,6 +197,7 @@ structure
 
 ```text
 structure(s)
+  -> (optional) supercell expansion for each discovered structure
   -> fan-out prepare(OpenMX) for each case
   -> fan-in aggregate graph_data to one LMDB
   -> submission-level hamnet training
@@ -194,6 +208,7 @@ structure(s)
 - 每个 case workflow 只跑到 `prepare`
 - 所有 case 的 `graph_data.npz` 会聚合成一个 LMDB
 - 然后启动一次 submission 级训练作业
+- 如果设置了 `supercell`，prepare 和训练数据聚合都基于扩胞后的结构
 - `fresh train`
   - 使用 `nao_max` 创建新模型
 - `fine-tune`
@@ -208,22 +223,36 @@ structure(s)
 如果 `structures` 指向单个结构文件：
 
 - `molecular_dynamics: false`
-  - 直接进入统一主流程
+  - 先按 `supercell` 物化有效结构，然后进入统一主流程
 - `molecular_dynamics: true`
-  - 先做 MD 扩展，再把每个温度点作为一个独立 case workflow 提交
+  - 先按 `supercell` 物化有效结构，再做 MD 扩展
+  - 每个 `温度 x snapshot` 组合都会成为一个独立 case workflow
 
 如果 `structures` 是目录：
 
 - 目录内每个子目录 case，或直接放在目录下的结构文件，都会展开成独立 case workflow
+- 如果设置了 `supercell`，会对每个发现到的结构分别扩胞
 - 即使 `molecular_dynamics: true`，也不会再做 MD 扩展
+
+## Supercell Semantics
+
+`supercell` 是 submission 级统一参数，不是某个单独 stage 的局部参数。
+
+- 扩胞发生在 workflow 展开之前
+- 扩胞后的结构会写到：
+  - `out/inputs/<case_id>/POSCAR`
+- 后续 MD / prepare / infer / train / postprocess 全部只使用这个扩胞后的有效结构
+- `supercell: [1, 1, 1]` 时不会额外改变晶胞内容，但内部仍按同一条统一逻辑处理
 
 ## Molecular Dynamics Defaults
 
 当前 MD 内置默认值来自代码：
 
-- 温度点：`250K ~ 349K`，共 `100` 个
+- 温度点：`250K ~ 340K`，步长 `10K`
+- 快照数：每个温度 `10` 个，总计 `100` 个结构
 - 步长：`2.0 fs`
-- 步数：`500`
+- 预热步数：`100`
+- 采样间隔：`20`
 - seed base：`12345`
 
 MD 只在“恰好提交 1 个结构”时生效；否则自动跳过。
@@ -374,6 +403,9 @@ python -m hambench status --job_id <job_id>
 out/
   report.md
   report.json
+  inputs/
+    case_xx/
+      POSCAR
   cases/
     case_xx/
       prepare/
@@ -401,6 +433,9 @@ out/
 - submission 根目录固定会生成：
   - `report.md`
   - `report.json`
+- 如果设置了 `supercell`，submission 根目录还会生成：
+  - `inputs/<case_id>/POSCAR`
+  - 这里保存的是统一编排真正使用的扩胞后结构
 - 每个 case 在 `prepare/graph/` 下会保留前处理生成的 `graph_data.npz`
 - 每个 case 在 `infer/prediction/` 下会保留：
   - `prediction_hamiltonian.npy`
@@ -449,13 +484,20 @@ cases/case_xx/postprocess/comparison/hamiltonian/
 当请求了 `band` 任务时，会生成：
 
 ```text
-cases/case_xx/postprocess/comparison/band/band_comparison.pdf
+cases/case_xx/postprocess/comparison/band/band_comparison.png
+cases/case_xx/postprocess/comparison/band/band_overlay.png
 ```
 
-这个文件是一个双 panel 能带对比图：
+其中：
 
-- 左图是 `HamNext`
-- 右图是 `DFT`
+- `band_comparison.png`
+  - 是一个双 panel 能带对比图
+  - 左图是 `HamNext`
+  - 右图是 `DFT`
+- `band_overlay.png`
+  - 是一张单 panel 叠加图
+  - `HamNext` 和 `DFT` 的能带画在同一张图里
+  - 用不同颜色区分，便于直接看两套能带是否重合
 
 #### Berry Curvature Comparison
 
@@ -486,6 +528,9 @@ cases/case_xx/postprocess/comparison/berry/
 out/
   report.md
   report.json
+  inputs/
+    case_xx/
+      POSCAR
   cases/
     case_xx/
       prepare/
@@ -509,6 +554,8 @@ out/
 - submission 根目录固定会生成：
   - `report.md`
   - `report.json`
+- 如果设置了 `supercell`，submission 根目录还会生成：
+  - `inputs/<case_id>/POSCAR`
 - `training/dataset/`
   - 保存聚合后的训练数据
   - `graph_data.lmdb/` 是所有 case 的图数据 LMDB
@@ -526,4 +573,4 @@ out/
 - `fresh train` 与 `fine-tune` 都写到同一套训练输出结构里
 - `train` 模式不生成 `infer/postprocess/comparison` 这些预测阶段结果或对比图
 
-如果同名输出目录已存在，workflow 会先清理旧内容，再写入新结果。
+如果同名输出目录已存在，`submit` 会在 workflow 展开前先清空整个 submission 输出根目录，再写入新结果；这样不会复用旧的 MD / case / comparison 残留内容。

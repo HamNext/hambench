@@ -7,12 +7,15 @@ the rest of the codebase can speak in terms of plain dictionaries and paths.
 """
 
 import itertools
+import json
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -68,17 +71,28 @@ def _vendor_root() -> Path:
     return Path(__file__).resolve().parents[1] / "vendor"
 
 
-def ensure_local_deps_on_path() -> None:
-    """Expose local vendor, HamNet, and HamKit packages on ``sys.path``."""
-    for candidate in (
+def _local_pythonpath_entries() -> list[str]:
+    repo_root = _project_root()
+    candidates = (
         _vendor_root(),
-        _project_root(),
-        _project_root() / "hamnet",
-        _project_root() / "hamkit",
-    ):
+        repo_root / "hambench",
+        repo_root / "hamnet",
+        repo_root / "hamkit",
+        repo_root,
+    )
+    entries: list[str] = []
+    for candidate in candidates:
         if not candidate.exists():
             continue
         candidate_str = str(candidate)
+        if candidate_str not in entries:
+            entries.append(candidate_str)
+    return entries
+
+
+def ensure_local_deps_on_path() -> None:
+    """Expose local vendor, HamNet, and HamKit packages on ``sys.path``."""
+    for candidate_str in _local_pythonpath_entries():
         if candidate_str not in sys.path:
             sys.path.insert(0, candidate_str)
 
@@ -307,8 +321,49 @@ def run_hamkit_postprocess(
     tasks: list[str],
     model_id: str,
 ) -> HamkitRunResult:
-    """Run HamKit postprocessing on one predicted Hamiltonian artifact bundle."""
+    """Run HamKit postprocessing in an isolated interpreter per invocation."""
+    output_dir = Path(output_dir).expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    payload = _run_hamkit_postprocess_subprocess(
+        request={
+            "prediction_hamiltonian_path": str(Path(prediction_hamiltonian_path).expanduser().resolve()),
+            "graph_data_path": str(Path(graph_data_path).expanduser().resolve()),
+            "structure_path": (
+                str(Path(structure_path).expanduser().resolve())
+                if structure_path not in (None, "")
+                else None
+            ),
+            "output_dir": str(output_dir),
+            "ham_type": str(ham_type),
+            "tasks": [str(item) for item in tasks],
+            "model_id": str(model_id),
+        },
+        output_dir=output_dir,
+    )
+    outputs = payload.get("outputs")
+    report_path = payload.get("report_path")
+    if not isinstance(outputs, dict) or report_path in (None, ""):
+        raise RuntimeError("hamkit subprocess returned an invalid result payload")
+    return HamkitRunResult(
+        outputs={str(key): str(value) for key, value in outputs.items()},
+        report_path=Path(str(report_path)).expanduser().resolve(),
+        backend_used=str(payload.get("backend_used") or "pyatb"),
+    )
+
+
+def _run_hamkit_postprocess_local(
+    *,
+    prediction_hamiltonian_path: Path,
+    graph_data_path: Path,
+    structure_path: Path | None,
+    output_dir: Path,
+    ham_type: str,
+    tasks: list[str],
+    model_id: str,
+) -> HamkitRunResult:
+    """Execute one HamKit postprocess call inside the current interpreter."""
     ensure_local_deps_on_path()
+    _ensure_mpi4py_or_stub()
     symbols = _import_hamkit_symbols()
     PostprocessConfig = symbols["PostprocessConfig"]
     HamGNNPostProcessor = symbols["HamGNNPostProcessor"]
@@ -318,10 +373,6 @@ def run_hamkit_postprocess(
     cfg.ham_type = ham_type
     cfg.model_id = model_id
     _configure_hamkit_band(cfg, structure_path=structure_path, graph_data_path=graph_data_path)
-
-    preflight_error = _hamkit_pyatb_preflight_error()
-    if preflight_error is not None:
-        raise RuntimeError(f"hamkit pyatb preflight failed: {preflight_error}")
 
     processor = HamGNNPostProcessor(config=cfg)
     result = processor.run(
@@ -340,6 +391,88 @@ def run_hamkit_postprocess(
         report_path=Path(result.report_path),
         backend_used="pyatb",
     )
+
+
+def _run_hamkit_postprocess_subprocess(*, request: dict[str, Any], output_dir: Path) -> dict[str, Any]:
+    request_path, result_path = _hamkit_subprocess_ipc_paths(output_dir)
+    try:
+        request_path.write_text(json.dumps(request, indent=2, sort_keys=True), encoding="utf-8")
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "hambench.runner.hamkit_worker",
+                "--request",
+                str(request_path),
+                "--result",
+                str(result_path),
+            ],
+            cwd=str(output_dir),
+            env=_subprocess_env_with_local_deps(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        result_payload = _load_hamkit_subprocess_payload(result_path)
+        if completed.returncode == 0:
+            if not isinstance(result_payload, dict):
+                raise RuntimeError("hamkit subprocess succeeded but did not write a result payload")
+            if str(result_payload.get("status", "")).strip().lower() != "success":
+                raise RuntimeError("hamkit subprocess reported success without a success payload")
+            result = result_payload.get("result")
+            if not isinstance(result, dict):
+                raise RuntimeError("hamkit subprocess returned an invalid result payload")
+            return result
+
+        if isinstance(result_payload, dict) and result_payload.get("error"):
+            detail = str(result_payload["error"])
+            tb_text = str(result_payload.get("traceback") or "").strip()
+            if tb_text:
+                detail = f"{detail}\n{tb_text}"
+            raise RuntimeError(detail)
+
+        stderr_text = str(completed.stderr or "").strip()
+        stdout_text = str(completed.stdout or "").strip()
+        detail = stderr_text or stdout_text or f"exit code {completed.returncode}"
+        raise RuntimeError(f"hamkit subprocess failed: {detail}")
+    finally:
+        request_path.unlink(missing_ok=True)
+        result_path.unlink(missing_ok=True)
+
+
+def _hamkit_subprocess_ipc_paths(output_dir: Path) -> tuple[Path, Path]:
+    output_dir = output_dir.expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".request.json",
+        prefix=".hambench_hamkit_",
+        dir=output_dir,
+        delete=False,
+        encoding="utf-8",
+    ) as handle:
+        request_path = Path(handle.name).resolve()
+    result_path = request_path.with_suffix(".result.json")
+    return request_path, result_path
+
+
+def _subprocess_env_with_local_deps() -> dict[str, str]:
+    env = dict(os.environ)
+    existing = str(env.get("PYTHONPATH") or "").strip()
+    entries = list(_local_pythonpath_entries())
+    if existing:
+        entries.append(existing)
+    env["PYTHONPATH"] = os.pathsep.join(entries)
+    return env
+
+
+def _load_hamkit_subprocess_payload(result_path: Path) -> dict[str, Any] | None:
+    if not result_path.exists():
+        return None
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    if isinstance(payload, dict):
+        return payload
+    return None
 
 
 def _configure_hamkit_band(cfg: Any, *, structure_path: Path | None, graph_data_path: Path) -> None:
@@ -501,42 +634,6 @@ def _import_hamkit_symbols() -> dict[str, Any]:
             "HamGNNPostProcessor": HamGNNPostProcessor,
             "PostprocessConfig": PostprocessConfig,
         }
-
-
-@lru_cache(maxsize=1)
-def _hamkit_pyatb_preflight_error() -> str | None:
-    ensure_local_deps_on_path()
-    _ensure_mpi4py_or_stub()
-    try:
-        from hamkit.postprocess.pyatb_backend import _default_pyatb_root
-    except Exception:
-        try:
-            from postprocess.pyatb_backend import _default_pyatb_root  # type: ignore
-        except Exception as exc:
-            return str(exc)
-
-    pyatb_root = Path(_default_pyatb_root()).resolve()
-    pyatb_src = pyatb_root / "src"
-    if not pyatb_src.exists():
-        return f"bundled pyatb src directory not found: {pyatb_src}"
-
-    pyatb_src_str = str(pyatb_src)
-    if pyatb_src_str not in sys.path:
-        sys.path.insert(0, pyatb_src_str)
-
-    try:
-        from mpi4py import MPI as _MPI  # noqa: F401
-        import pyatb  # noqa: F401
-        from pyatb.interface_python import interface_python as _interface_python  # noqa: F401
-        from pyatb.tb import tb as _tb_class  # noqa: F401
-        from pyatb.tb.multixr import multiXR as _multi_xr  # noqa: F401
-        from pyatb.fermi.band_structure import Band_Structure as _band_structure  # noqa: F401
-        from pyatb.berry.berry_curvature import Berry_Curvature as _berry_curvature  # noqa: F401
-        from pyatb.berry.optical_conductivity import Optical_Conductivity as _optical_cond  # noqa: F401
-    except Exception as exc:
-        return str(exc)
-    return None
-
 
 def _align_band_outputs_midgap(
     *,

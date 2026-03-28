@@ -375,6 +375,75 @@ def test_interrupt_running_shared_hot_infer_is_deferred_without_service_cancel(t
     assert current["details"]["infer_job_id"] == "infer-job-1"
 
 
+def test_release_hot_infer_does_not_query_peer_status_when_counting_references(tmp_path: Path, monkeypatch) -> None:
+    tasks = _import_tasks_with_fake_redis(tmp_path, monkeypatch)
+    fake_redis = _FakeRedis()
+    snapshot_dir = tmp_path / "workflow_state"
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(tasks, "redis_client", fake_redis)
+    monkeypatch.setattr(tasks, "WORKFLOW_SNAPSHOT_DIR", snapshot_dir)
+
+    workdir_done = tmp_path / "post_case"
+    workdir_peer = tmp_path / "infer_case"
+    workdir_done.mkdir(parents=True, exist_ok=True)
+    workdir_peer.mkdir(parents=True, exist_ok=True)
+    model_path = tmp_path / "shared_model.hamnet.pt"
+    model_path.write_text("demo", encoding="utf-8")
+    shared_service = {
+        "service_id": "svc-shared-1",
+        "service_key": "shared-service-key",
+        "slurm_job_id": "56781",
+    }
+
+    peer = {
+        "task_id": "wf-infer-peer",
+        "workdir": str(workdir_peer),
+        "status": "submitted_to_infer",
+        "infer_job_id": "infer-peer-1",
+        "infer_job_backend": "hot_infer",
+        "status_log": [],
+        "results": {},
+        "artifacts": {},
+        "hot_infer_service": dict(shared_service),
+        "workflow_params": {"model": str(model_path), "device": "cuda"},
+    }
+    tasks._store_task(tasks.QUEUE_INFER_WAITING, "wf-infer-peer", peer)
+
+    cancelled: list[str] = []
+    monkeypatch.setattr(
+        tasks.hot_infer_manager,
+        "cancel_service",
+        lambda service, status="reclaimed", reason=None: cancelled.append(str(service.get("service_id"))) or {},
+    )
+    monkeypatch.setattr(
+        tasks.hot_infer_manager,
+        "query_predict",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("reference counting must not query peer status")),
+    )
+
+    done = {
+        "task_id": "wf-post-done",
+        "workdir": str(workdir_done),
+        "status": "submitted_to_postprocess",
+        "status_log": [],
+        "results": {},
+        "artifacts": {},
+        "hot_infer_service": dict(shared_service),
+        "workflow_params": {"model": str(model_path), "device": "cuda"},
+    }
+
+    released = tasks._release_hot_infer_if_unused(
+        tasks.QUEUE_POST_WAITING,
+        "wf-post-done",
+        done,
+        status="reclaimed",
+        reason="workflow no longer needs hot infer after infer stage",
+    )
+
+    assert released is None
+    assert cancelled == []
+
+
 def test_resume_clears_deferred_hot_infer_interrupt_request(tmp_path: Path, monkeypatch) -> None:
     tasks = _import_tasks_with_fake_redis(tmp_path, monkeypatch)
     fake_redis = _FakeRedis()

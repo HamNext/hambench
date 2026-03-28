@@ -6,9 +6,11 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 
-DEFAULT_MD_TEMPERATURES = tuple(range(250, 350))
+DEFAULT_MD_TEMPERATURES = tuple(range(250, 341, 10))
 DEFAULT_MD_TIMESTEP_FS = 2.0
-DEFAULT_MD_RUN_STEPS = 500
+DEFAULT_MD_WARMUP_STEPS = 100
+DEFAULT_MD_SNAPSHOT_INTERVAL_STEPS = 20
+DEFAULT_MD_SNAPSHOT_COUNT = 10
 DEFAULT_MD_SEED_BASE = 12345
 DEFAULT_MD_LAMMPS_EXEC = Path("/data/home/hzshi/build-lammps-mace-kk/lmp")
 DEFAULT_MD_POTENTIAL_MODEL = Path("/data/home/hzshi/mace-mpa-0-medium.model-mliap_lammps_nocueq.pt")
@@ -22,7 +24,9 @@ _MD_KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "md_temperature": ("MD_Temperature",),
     "md_temperature_values": ("MD_Temperature_Values", "md_temperatures", "MD_Temperatures"),
     "md_timestep_fs": ("MD_TimeStep_fs", "md_timestep", "MD_TimeStep"),
-    "md_run_steps": ("MD_RunSteps", "md_runsteps", "MD_RunSteps"),
+    "md_warmup_steps": ("MD_Warmup_Steps",),
+    "md_snapshot_interval_steps": ("MD_Snapshot_Interval_Steps",),
+    "md_snapshot_count": ("MD_Snapshot_Count",),
     "md_seed_base": ("MD_Seed_Base", "md_seed", "MD_Seed"),
     "md_temperature_index": ("MD_Temperature_Index",),
     "md_lammps_exec": ("MD_LAMMPS_Exec",),
@@ -94,20 +98,29 @@ def md_temperature_values(payload: Mapping[str, Any]) -> list[float]:
 
 
 def md_task_specs(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Expand MD config into one concrete task spec per temperature."""
+    """Expand MD config into one concrete task spec per temperature snapshot."""
     normalized = normalize_md_keys(payload)
     temperatures = md_temperature_values(normalized)
     seed_base = int(_lookup(normalized, "md_seed_base", default=DEFAULT_MD_SEED_BASE))
+    snapshot_count = int(_lookup(normalized, "md_snapshot_count", default=DEFAULT_MD_SNAPSHOT_COUNT))
+    if snapshot_count <= 0:
+        raise ValueError(f"md_snapshot_count must be positive, got: {snapshot_count}")
     specs: list[dict[str, Any]] = []
     for index, temperature in enumerate(temperatures):
-        specs.append(
-            {
-                "temperature": float(temperature),
-                "temperature_index": int(index),
-                "temperature_label": format_temperature_label(temperature),
-                "seed": int(seed_base + index),
-            }
-        )
+        temperature_label = format_temperature_label(temperature)
+        seed = int(seed_base + index)
+        for snapshot_index in range(snapshot_count):
+            specs.append(
+                {
+                    "temperature": float(temperature),
+                    "temperature_index": int(index),
+                    "temperature_label": temperature_label,
+                    "seed": seed,
+                    "snapshot_index": int(snapshot_index),
+                    "snapshot_label": format_snapshot_label(snapshot_index, snapshot_count=snapshot_count),
+                    "snapshot_count": int(snapshot_count),
+                }
+            )
     return specs
 
 
@@ -118,6 +131,16 @@ def format_temperature_label(temperature: float) -> str:
         return f"{int(round(rounded)):03d}K"
     text = f"{rounded:.3f}".rstrip("0").rstrip(".")
     return f"{text}K"
+
+
+def format_snapshot_label(snapshot_index: int, *, snapshot_count: int) -> str:
+    """Format one snapshot index as a stable directory-friendly label."""
+    if snapshot_index < 0:
+        raise ValueError(f"snapshot_index must be non-negative, got: {snapshot_index}")
+    if snapshot_count <= 0:
+        raise ValueError(f"snapshot_count must be positive, got: {snapshot_count}")
+    width = max(2, len(str(snapshot_count - 1)))
+    return f"s{snapshot_index:0{width}d}"
 
 
 def sanitize_case_id(name: str) -> str:

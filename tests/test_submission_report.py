@@ -104,7 +104,11 @@ def test_submission_status_generates_aggregate_report(tmp_path: Path, monkeypatc
             "md": {
                 "temperature": 300.0,
                 "temperature_label": "300K",
-                "run_steps": 5000,
+                "warmup_steps": 5000,
+                "snapshot_interval_steps": 25,
+                "snapshot_count": 2,
+                "snapshot_index": 0,
+                "snapshot_label": "s00",
                 "timestep_fs": 2.0,
                 "potential_name": "mace_universal",
                 "structure_path": str(case0_dir / "md" / "POSCAR"),
@@ -148,12 +152,19 @@ def test_submission_status_generates_aggregate_report(tmp_path: Path, monkeypatc
                 "workdir": str(case0_dir),
                 "workflow_id": "wf-ok",
                 "md_temperature": 300.0,
+                "md_temperature_label": "300K",
+                "md_snapshot_index": 0,
+                "md_snapshot_label": "s00",
             },
             {
                 "case_id": "case_01",
                 "source_path": str(case1_dir / "POSCAR"),
                 "workdir": str(case1_dir),
                 "workflow_id": "wf-fail",
+                "md_temperature": 300.0,
+                "md_temperature_label": "300K",
+                "md_snapshot_index": 1,
+                "md_snapshot_label": "s01",
             },
         ],
         "config": {
@@ -164,11 +175,13 @@ def test_submission_status_generates_aggregate_report(tmp_path: Path, monkeypatc
             "requested": True,
             "applied": True,
             "generated_cases": 2,
-            "temperature_count": 2,
-            "temperature_min": 250.0,
+            "temperature_count": 1,
+            "temperature_min": 300.0,
             "temperature_max": 300.0,
             "timestep_fs": 2.0,
-            "run_steps": 5000,
+            "warmup_steps": 5000,
+            "snapshot_interval_steps": 25,
+            "snapshot_count": 2,
             "potential": "mace_universal",
         },
     }
@@ -231,10 +244,12 @@ def test_submission_status_generates_aggregate_report(tmp_path: Path, monkeypatc
     assert report["summary"]["warning_count"] == 1
     assert report["molecular_dynamics"]["applied"] is True
     assert report["molecular_dynamics"]["generated_cases"] == 2
+    assert report["molecular_dynamics"]["temperature_count"] == 1
     assert report["metrics"]["dft_hamiltonian"]["enabled"] is True
     assert report["metrics"]["dft_hamiltonian"]["cases_compared"] == 1
     assert report["cases"][0]["status"] == "success"
     assert report["cases"][0]["molecular_dynamics"]["temperature"] == 300.0
+    assert report["cases"][0]["molecular_dynamics"]["snapshot_label"] == "s00"
     assert report["cases"][1]["status"] == "failed"
 
     stored = json.loads(redis_client.hget(SUBMISSION_HASH, "sub123"))

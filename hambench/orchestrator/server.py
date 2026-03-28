@@ -21,9 +21,18 @@ from ..api.submit_schema import (
     normalize_submit_config,
     select_submit_section,
 )
-from ..md import format_temperature_label, md_requested, md_task_specs, sanitize_case_id
+from ..md import (
+    DEFAULT_MD_SNAPSHOT_COUNT,
+    DEFAULT_MD_SNAPSHOT_INTERVAL_STEPS,
+    DEFAULT_MD_TIMESTEP_FS,
+    DEFAULT_MD_WARMUP_STEPS,
+    md_requested,
+    md_task_specs,
+    sanitize_case_id,
+)
 from ..report.submission import ensure_submission_report
-from ..runner.prepare import discover_cases
+from ..runner.pipeline import _reset_output_dir
+from ..runner.prepare import discover_cases, materialize_supercell_cases
 from .config import load_orchestrator_config_from_env, set_active_config_path
 from .utils import find_free_port, write_server_info
 
@@ -139,12 +148,17 @@ def _submit_workflows(task_mod: Any, section: dict[str, Any]) -> dict[str, Any]:
     structures = Path(str(data["structures"])).expanduser().resolve()
     if not structures.exists():
         raise ValueError(f"structures path not found: {structures}")
-    out_root = Path(str(data["out"])).expanduser().resolve()
+    out_root = _prepare_submission_out_root(data)
     cases_root = out_root / "cases"
 
     discovered_cases = discover_cases(structures)
-    md_meta = _build_md_submission_metadata(data, discovered_cases)
-    cases = _expand_cases_for_md(discovered_cases, data, md_meta=md_meta)
+    effective_cases = materialize_supercell_cases(
+        discovered_cases,
+        supercell=data.get("supercell"),
+        out_root=out_root,
+    )
+    md_meta = _build_md_submission_metadata(data, effective_cases)
+    cases = _expand_cases_for_md(effective_cases, data, md_meta=md_meta)
     submission_id = uuid.uuid4().hex[:12]
     workflow_ids: list[str] = []
     case_entries: list[dict[str, str]] = []
@@ -163,6 +177,10 @@ def _submit_workflows(task_mod: Any, section: dict[str, Any]) -> dict[str, Any]:
             workflow_params["md_temperature_index"] = md_spec["temperature_index"]
             workflow_params["md_seed"] = md_spec["seed"]
             workflow_params["md_temperature_label"] = md_spec["temperature_label"]
+            workflow_params["md_snapshot_index"] = md_spec["snapshot_index"]
+            workflow_params["md_snapshot_label"] = md_spec["snapshot_label"]
+            workflow_params["md_snapshot_count"] = md_spec["snapshot_count"]
+            workflow_params["md_output_dir"] = str((out_root / "md" / md_spec["temperature_label"]).resolve())
         elif md_requested(data):
             workflow_params["molecular_dynamics_requested"] = True
             workflow_params["molecular_dynamics_skip_reason"] = str(md_meta.get("skipped_reason") or "")
@@ -183,6 +201,9 @@ def _submit_workflows(task_mod: Any, section: dict[str, Any]) -> dict[str, Any]:
                 "workdir": str(case_workdir.resolve()),
                 "workflow_id": task.id,
                 **({"md_temperature": md_spec["temperature"]} if md_spec is not None else {}),
+                **({"md_temperature_label": md_spec["temperature_label"]} if md_spec is not None else {}),
+                **({"md_snapshot_index": md_spec["snapshot_index"]} if md_spec is not None else {}),
+                **({"md_snapshot_label": md_spec["snapshot_label"]} if md_spec is not None else {}),
             }
         )
 
@@ -223,6 +244,19 @@ def _submit_workflows(task_mod: Any, section: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _prepare_submission_out_root(data: dict[str, Any]) -> Path:
+    """Create a clean submission-level output root before any workflows start."""
+    out_root = Path(str(data["out"])).expanduser().resolve()
+    protected_paths: list[Path] = [Path(str(data["structures"])).expanduser().resolve()]
+    model_raw = data.get("model")
+    if model_raw not in (None, ""):
+        protected_paths.append(Path(str(model_raw)).expanduser().resolve())
+    if out_root.exists():
+        _reset_output_dir(out_root, protected_paths=protected_paths)
+    out_root.mkdir(parents=True, exist_ok=True)
+    return out_root
+
+
 def _build_md_submission_metadata(data: dict[str, Any], cases: list[Any]) -> dict[str, Any]:
     requested = md_requested(data)
     meta: dict[str, Any] = {
@@ -239,16 +273,22 @@ def _build_md_submission_metadata(data: dict[str, Any], cases: list[Any]) -> dic
         meta["skipped_reason"] = "MD requires a structure file input; graph/pt inputs cannot be expanded by MD"
         return meta
     specs = md_task_specs(data)
+    temperatures = [float(spec["temperature"]) for spec in specs]
+    temperature_labels = list(dict.fromkeys(str(spec["temperature_label"]) for spec in specs))
     meta.update(
         {
             "applied": True,
             "generated_cases": len(specs),
-            "temperature_count": len(specs),
-            "temperature_min": min(spec["temperature"] for spec in specs),
-            "temperature_max": max(spec["temperature"] for spec in specs),
-            "temperature_labels": [spec["temperature_label"] for spec in specs],
-            "timestep_fs": float(data.get("md_timestep_fs", 2.0)),
-            "run_steps": int(data.get("md_run_steps", 500)),
+            "temperature_count": len(temperature_labels),
+            "temperature_min": min(temperatures),
+            "temperature_max": max(temperatures),
+            "temperature_labels": temperature_labels,
+            "timestep_fs": float(data.get("md_timestep_fs", DEFAULT_MD_TIMESTEP_FS)),
+            "warmup_steps": int(data.get("md_warmup_steps", DEFAULT_MD_WARMUP_STEPS)),
+            "snapshot_interval_steps": int(
+                data.get("md_snapshot_interval_steps", DEFAULT_MD_SNAPSHOT_INTERVAL_STEPS)
+            ),
+            "snapshot_count": int(data.get("md_snapshot_count", DEFAULT_MD_SNAPSHOT_COUNT)),
             "source_case_id": str(cases[0].case_id),
             "source_path": str(cases[0].source_path),
             "potential": "mace_universal",
@@ -263,7 +303,7 @@ def _expand_cases_for_md(cases: list[Any], data: dict[str, Any], *, md_meta: dic
     base_case = cases[0]
     expanded: list[dict[str, Any]] = []
     for spec in md_task_specs(data):
-        case_id = sanitize_case_id(f"{base_case.case_id}_{format_temperature_label(spec['temperature'])}")
+        case_id = sanitize_case_id(f"{base_case.case_id}_{spec['temperature_label']}_{spec['snapshot_label']}")
         expanded_case = type(base_case)(
             case_id=case_id,
             source_path=base_case.source_path,

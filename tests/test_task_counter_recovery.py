@@ -180,3 +180,71 @@ def test_snapshot_recovery_rebuilds_running_counters(tmp_path: Path, monkeypatch
     assert tasks.redis_client.hexists(tasks.QUEUE_POST_WAITING, "post_task")
 
     sys.modules.pop("hambench.orchestrator.tasks", None)
+
+
+def test_snapshot_recovery_does_not_query_hot_infer_service(tmp_path: Path, monkeypatch) -> None:
+    state_dir = tmp_path / "state"
+    workflow_state_dir = state_dir / "workflow_state"
+    workflow_state_dir.mkdir(parents=True, exist_ok=True)
+
+    config_path = tmp_path / "orchestrator.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "orchestrator": {
+                    "state_dir": str(state_dir),
+                    "stage_state_dir": str(state_dir / "stage_state"),
+                    "redis_host": "fake",
+                    "redis_port": 0,
+                    "redis_db": 0,
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    (workflow_state_dir / "infer_hot.json").write_text(
+        json.dumps(
+            {
+                "task_id": "infer_hot",
+                "queue": "hamgnn_waiting_tasks",
+                "details": {
+                    "task_id": "infer_hot",
+                    "status": "submitted_to_infer",
+                    "infer_job_id": "hot-job-1",
+                    "infer_job_backend": "hot_infer",
+                    "hot_infer_service": {
+                        "service_id": "svc-hot-1",
+                        "service_key": "svc-key-1",
+                    },
+                    "workflow_params": {
+                        "model": str(tmp_path / "shared.hamnet.pt"),
+                        "device": "cuda",
+                    },
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    import redis as redis_module
+    import hambench.orchestrator.hot_infer as hot_infer_module
+
+    monkeypatch.setenv("HAMBENCH_ORCH_CONFIG", str(config_path))
+    monkeypatch.setattr(redis_module, "StrictRedis", _FakeRedis)
+    monkeypatch.setattr(
+        hot_infer_module.HotInferManager,
+        "query_predict",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("recovery must not query hot infer status")),
+    )
+    sys.modules.pop("hambench.orchestrator.tasks", None)
+
+    tasks = importlib.import_module("hambench.orchestrator.tasks")
+
+    assert tasks._running_count(tasks.RUNNING_INFER_JOBS) == 1
+    assert tasks.redis_client.hexists(tasks.QUEUE_INFER_WAITING, "infer_hot")
+
+    sys.modules.pop("hambench.orchestrator.tasks", None)

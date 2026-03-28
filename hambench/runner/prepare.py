@@ -15,7 +15,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -91,7 +91,11 @@ class PreparedCase:
 
 
 def discover_cases(structures: Path) -> list[CaseInput]:
-    """Discover one or more cases from a file, directory, or case tree."""
+    """Discover one or more cases from a file or a directory tree.
+
+    A directory only acts as a container. Hambench does not treat the directory
+    itself as an implicit case anymore.
+    """
     structures = structures.resolve()
     if not structures.exists():
         raise FileNotFoundError(f"structures path not found: {structures}")
@@ -102,10 +106,6 @@ def discover_cases(structures: Path) -> list[CaseInput]:
         return [case]
 
     direct_cases: list[CaseInput] = []
-    dir_case = _build_case_for_directory(structures)
-    if dir_case is not None:
-        direct_cases.append(dir_case)
-
     for entry in sorted(structures.iterdir()):
         if entry.is_dir():
             child = _build_case_for_directory(entry)
@@ -119,6 +119,22 @@ def discover_cases(structures: Path) -> list[CaseInput]:
     if direct_cases:
         return _dedupe_case_ids(direct_cases)
     raise ValueError(f"no supported cases found under: {structures}")
+
+
+def materialize_supercell_cases(
+    cases: Sequence[CaseInput],
+    *,
+    supercell: Sequence[int] | None,
+    out_root: Path,
+) -> list[CaseInput]:
+    """Write supercell-expanded structures and return updated case inputs."""
+    factors = _normalize_supercell_factors(supercell)
+    if factors == (1, 1, 1):
+        return list(cases)
+    return [
+        _materialize_supercell_case(case, supercell=factors, out_root=out_root)
+        for case in cases
+    ]
 
 
 def prepare_case(
@@ -448,6 +464,49 @@ def _dedupe_case_ids(cases: list[CaseInput]) -> list[CaseInput]:
 def _sanitize_case_id(name: str) -> str:
     clean = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in name.strip())
     return clean or "case"
+
+
+def _normalize_supercell_factors(supercell: Sequence[int] | None) -> tuple[int, int, int]:
+    if supercell in (None, ()):
+        return (1, 1, 1)
+    if len(supercell) != 3:
+        raise ValueError(f"supercell must contain exactly 3 integers, got {len(supercell)}")
+    factors = tuple(int(value) for value in supercell)
+    if any(value <= 0 for value in factors):
+        raise ValueError(f"supercell entries must be positive integers, got {list(factors)}")
+    return factors
+
+
+def _materialize_supercell_case(
+    case: CaseInput,
+    *,
+    supercell: tuple[int, int, int],
+    out_root: Path,
+) -> CaseInput:
+    if case.structure_path is None:
+        raise FileNotFoundError(
+            f"case {case.case_id} has no structure file; supercell expansion requires structure input"
+        )
+    try:
+        from pymatgen.io.vasp import Poscar  # type: ignore[import-not-found]
+    except Exception as exc:  # pragma: no cover
+        raise RuntimeError("supercell expansion requires pymatgen") from exc
+
+    structure = _load_pymatgen_structure_any(case.structure_path)
+    expanded = structure.copy()
+    expanded.make_supercell(list(supercell))
+
+    out_dir = (out_root / "inputs" / case.case_id).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = (out_dir / "POSCAR").resolve()
+    Poscar(expanded).write_file(str(out_path))
+
+    return CaseInput(
+        case_id=case.case_id,
+        source_path=case.source_path,
+        structure_path=out_path,
+        graph_data_path=None,
+    )
 
 
 def _try_generate_graph_data(case: CaseInput, workdir: Path, config: PrepareConfig) -> Path | None:
