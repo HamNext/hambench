@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from .. import DEFAULT_HAMKIT_TASKS, DEFAULT_OPENMX_MODULE
+from ..hamkit_tasks import normalize_hamkit_task_name, normalize_hamkit_tasks
 from ..integrations.hamnet import get_hamnet_schema_version
 from ..md import (
     DEFAULT_MD_ACTIVATE_COMMAND,
@@ -389,6 +390,7 @@ def _run_postprocess_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Pa
         )
         for key, copied_dir in predicted_physics_dirs.items():
             artifacts[key] = str(copied_dir.resolve())
+        hamkit_errors = _hamkit_error_records(getattr(result, "errors", []))
         response: dict[str, Any] = {
             "output_dir": str(output_dir.resolve()),
             "backend_used": result.backend_used,
@@ -396,6 +398,9 @@ def _run_postprocess_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Pa
             "completed_tasks": sorted(str(key) for key in result.outputs.keys()),
             "artifacts": artifacts,
         }
+        if hamkit_errors:
+            response["hamkit_errors"] = hamkit_errors
+            response["failed_tasks"] = _hamkit_failed_tasks(hamkit_errors)
         if skipped_tasks:
             response["skipped_tasks"] = skipped_tasks
         if absorption_skip_metrics is not None:
@@ -471,6 +476,10 @@ def _run_postprocess_job(payload: dict[str, Any], *, base_dir: Path, job_dir: Pa
                                 "predicted_fermi_energy": float(result.fermi_energy),
                                 "dft_fermi_energy": float(dft_result.fermi_energy),
                             }
+                    dft_hamkit_errors = _hamkit_error_records(getattr(dft_result, "errors", []))
+                    if dft_hamkit_errors:
+                        response["hamkit_dft_errors"] = dft_hamkit_errors
+                        response["failed_dft_tasks"] = _hamkit_failed_tasks(dft_hamkit_errors)
                     dft_physics_dirs = _copy_hamkit_physics_output_dirs(
                         dft_result.outputs,
                         compare_root,
@@ -761,19 +770,18 @@ def _copy_if_exists(source: Path | None, target: Path) -> Path | None:
 def _copy_hamkit_physics_output_dirs(outputs: Mapping[str, Any], root: Path, *, role: str) -> dict[str, Path]:
     """Persist HamKit task directories that are otherwise lost with the runtime tempdir."""
     role_normalized = str(role).strip().lower()
-    specs = (
-        ("pdos", "pdos", "hamkit_pdos"),
-        ("optical_conductivity", "optical_conductivity", "hamkit_optical_conductivity"),
-        ("polarization", "polarization", "hamkit_polarization"),
-    )
     copied: dict[str, Path] = {}
-    for output_key, directory_name, artifact_key in specs:
+    for raw_key, raw_source in outputs.items():
+        task = normalize_hamkit_task_name(raw_key)
+        if task == "fermi_energy":
+            continue
         if role_normalized == "dft":
-            artifact_key = artifact_key.replace("hamkit_", "hamkit_dft_", 1)
-            target = root / directory_name / "dft"
+            artifact_key = f"hamkit_dft_{task}"
+            target = root / task / "dft"
         else:
-            target = root / directory_name
-        copied_dir = _copy_hamkit_output_dir(outputs.get(output_key), target)
+            artifact_key = f"hamkit_{task}"
+            target = root / task
+        copied_dir = _copy_hamkit_output_dir(raw_source, target)
         if copied_dir is not None:
             copied[artifact_key] = copied_dir
     return copied
@@ -807,6 +815,46 @@ def _hamkit_fermi_metrics(result: Any) -> dict[str, Any]:
     if fermi_path is not None:
         out["fermi_energy_path"] = str(Path(fermi_path).expanduser().resolve())
     return out
+
+
+def _hamkit_error_records(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in value:
+        if isinstance(item, Mapping):
+            raw_task = item.get("task")
+            task = normalize_hamkit_task_name(raw_task) if raw_task not in (None, "") else "unknown"
+            error = _compact_error_text(str(item.get("error") or item.get("message") or "HamKit task failed"))
+            record: dict[str, Any] = {
+                "task": task,
+                "error": error,
+            }
+            if item.get("traceback") not in (None, ""):
+                record["traceback"] = str(item["traceback"])
+            out.append(record)
+        elif item not in (None, ""):
+            out.append({"task": "unknown", "error": _compact_error_text(str(item))})
+    return out
+
+
+def _hamkit_failed_tasks(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    failed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in errors:
+        raw_task = item.get("task")
+        task = normalize_hamkit_task_name(raw_task) if raw_task not in (None, "") else "unknown"
+        if task in seen:
+            continue
+        seen.add(task)
+        failed.append(
+            {
+                "task": task,
+                "status": "failed",
+                "reason": str(item.get("error") or "HamKit task failed"),
+            }
+        )
+    return failed
 
 
 def _run_effective_mass_comparison(
@@ -1459,8 +1507,13 @@ def _run_hamkit_metric_task_safe(
             task_options=task_options,
         )
     except Exception as exc:
-        return {"outputs": {}, "error": str(exc), "diagnostics": None}
-    return {"outputs": dict(result.outputs), "error": None, "diagnostics": result.diagnostics}
+        return {"outputs": {}, "error": str(exc), "diagnostics": None, "hamkit_errors": []}
+    return {
+        "outputs": dict(result.outputs),
+        "error": None,
+        "diagnostics": result.diagnostics,
+        "hamkit_errors": _hamkit_error_records(getattr(result, "errors", [])),
+    }
 
 
 def _hamkit_boltz_transport_diagnostics(result: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -1480,16 +1533,14 @@ def _copy_hamkit_output_dir(source: Any, target: Path, *, filenames: tuple[str, 
     target = target.expanduser().resolve()
     if target.exists():
         shutil.rmtree(target)
-    target.mkdir(parents=True, exist_ok=True)
     if filenames is None:
-        for child in source_path.iterdir():
-            if child.is_file():
-                shutil.copy2(child, target / child.name)
-    else:
-        for name in filenames:
-            source_file = source_path / name
-            if source_file.exists() and source_file.is_file():
-                shutil.copy2(source_file, target / source_file.name)
+        shutil.copytree(source_path, target)
+        return target
+    target.mkdir(parents=True, exist_ok=True)
+    for name in filenames:
+        source_file = source_path / name
+        if source_file.exists() and source_file.is_file():
+            shutil.copy2(source_file, target / source_file.name)
     return target
 
 
@@ -1583,12 +1634,7 @@ def _empty_hamkit_postprocess_result(
 
 
 def _normalize_task_name(task: Any) -> str:
-    normalized = str(task).strip().lower().replace("-", "_")
-    if normalized == "dos":
-        return "pdos"
-    if normalized == "optical":
-        return "optical_conductivity"
-    return normalized
+    return normalize_hamkit_task_name(task)
 
 
 def _remove_if_exists(path_like: Any) -> None:
@@ -1967,13 +2013,7 @@ def _as_bool(value: Any) -> bool:
 
 
 def _parse_tasks(value: Any) -> list[str]:
-    if value is None:
-        return list(DEFAULT_HAMKIT_TASKS)
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    if isinstance(value, (list, tuple)):
-        return [str(item).strip() for item in value if str(item).strip()]
-    raise TypeError("tasks must be a string or list")
+    return normalize_hamkit_tasks(value, default=DEFAULT_HAMKIT_TASKS)
 
 
 def _default_infer_device() -> str:

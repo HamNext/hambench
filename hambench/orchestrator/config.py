@@ -64,6 +64,7 @@ def _default_slurm_monitor() -> dict[str, Any]:
 def _default_workflow_options() -> dict[str, Any]:
     return {
         "stuck_task_threshold": 3600,
+        "max_infer_retries": 3,
         "cleanup_suffixes": [".scfout", ".npz", ".npy", ".xyz", ".UCell", ".std", ".input", ".err"],
     }
 

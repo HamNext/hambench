@@ -85,6 +85,43 @@ def test_run_hamkit_postprocess_uses_case_local_subprocess(tmp_path: Path, monke
     assert result.report_path == (output_dir.resolve() / "report.json")
     assert result.backend_used == "pyatb"
     assert result.diagnostics == {"boltz_transport": {"window_policy": "raise"}}
+    assert result.errors == []
+
+
+def test_run_hamkit_postprocess_returns_hamkit_partial_errors(tmp_path: Path, monkeypatch) -> None:
+    prediction_path, graph_path = _write_minimal_hamkit_inputs(tmp_path)
+
+    def fake_run(cmd, **kwargs):
+        result_path = Path(cmd[cmd.index("--result") + 1])
+        result_path.write_text(
+            json.dumps(
+                {
+                    "status": "success",
+                    "result": {
+                        "outputs": {"band": str(Path(kwargs["cwd"]).resolve() / "Out" / "Band_Structure")},
+                        "report_path": str(Path(kwargs["cwd"]).resolve() / "report.json"),
+                        "backend_used": "pyatb",
+                        "errors": [{"task": "chern", "error": "integrator failed"}],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("hambench.runner.adapters.subprocess.run", fake_run)
+
+    result = run_hamkit_postprocess(
+        prediction_hamiltonian_path=prediction_path,
+        graph_data_path=graph_path,
+        structure_path=None,
+        output_dir=tmp_path / "physics",
+        ham_type="openmx",
+        tasks=["band", "chern"],
+        model_id="demo",
+    )
+
+    assert result.errors == [{"task": "chern", "error": "integrator failed"}]
 
 
 def test_run_hamkit_postprocess_raises_on_subprocess_error(tmp_path: Path, monkeypatch) -> None:
@@ -179,6 +216,16 @@ def test_hamkit_boltz_window_policy_is_forwarded() -> None:
     assert cfg.boltz_transport.window_policy == "shrink"
     assert cfg.boltz_transport.electron_num == 6.0
 
+    alias_cfg = _Config()
+    adapters._configure_hamkit_task_options(
+        alias_cfg,
+        {"transport": {"window_policy": "warn", "electron_num": 7}},
+        electron_num=None,
+    )
+
+    assert alias_cfg.boltz_transport.window_policy == "warn"
+    assert alias_cfg.boltz_transport.electron_num == 7.0
+
 
 def test_hamkit_boltz_defaults_are_preserved_when_not_configured() -> None:
     class _BoltzConfig:
@@ -228,6 +275,30 @@ def test_hamkit_task_options_forward_non_metric_sections() -> None:
     assert cfg.band.fermi_energy == "Auto"
     assert cfg.band.kpoint_mode == "mp"
     assert cfg.band.mp_grid == (4, 4, 4)
+
+
+def test_hamkit_auto_occ_band_defaults_cover_new_occ_band_tasks() -> None:
+    class _OccConfig:
+        occ_band: object = 1
+
+    class _Config:
+        nspin: int = 1
+
+        def __init__(self) -> None:
+            self.jdos = _OccConfig()
+            self.shift_current = _OccConfig()
+            self.wilson_loop = _OccConfig()
+
+    cfg = _Config()
+    adapters._configure_hamkit_task_options(
+        cfg,
+        {"jdos": {"occ_band": "auto"}},
+        electron_num=10,
+    )
+
+    assert cfg.jdos.occ_band == 5
+    assert cfg.shift_current.occ_band == 5
+    assert cfg.wilson_loop.occ_band == 5
 
 
 def test_try_build_pymatgen_kpath_prefers_hinuma(monkeypatch, tmp_path: Path) -> None:

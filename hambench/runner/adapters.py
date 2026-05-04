@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from ..hamkit_tasks import normalize_hamkit_task_name, normalize_hamkit_tasks
 from ..integrations.hamnet import write_pair_prediction_files
 
 INT_FIELDS = {"z", "edge_index", "cell_shift", "inv_edge_idx", "batch"}
@@ -75,6 +76,7 @@ class HamkitRunResult:
     electron_num: int | None = None
     fermi_energy_path: Path | None = None
     diagnostics: dict[str, Any] | None = None
+    errors: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _project_root() -> Path:
@@ -440,6 +442,9 @@ def run_hamkit_postprocess(
     diagnostics = payload.get("diagnostics")
     if not isinstance(diagnostics, dict):
         diagnostics = _load_hamkit_report_diagnostics(report)
+    errors = payload.get("errors")
+    if not isinstance(errors, list):
+        errors = _load_hamkit_report_errors(report)
     return HamkitRunResult(
         outputs={str(key): str(value) for key, value in outputs.items()},
         report_path=report,
@@ -453,6 +458,7 @@ def run_hamkit_postprocess(
             else None
         ),
         diagnostics=diagnostics,
+        errors=_normalize_hamkit_error_records(errors),
     )
 
 
@@ -514,7 +520,7 @@ def _run_hamkit_postprocess_local(
     run_tasks = [task for task in normalized_tasks if task != "fermi_energy"]
     if not run_tasks:
         return HamkitRunResult(
-            outputs={"fermi_energy": str(fermi_metadata["path"])},
+            outputs={"fermi_energy": str(fermi_metadata["output_dir"])},
             report_path=Path(str(fermi_metadata["report_path"])),
             backend_used="pyatb",
             fermi_energy=_float_or_none(fermi_metadata.get("fermi_energy")),
@@ -533,8 +539,8 @@ def _run_hamkit_postprocess_local(
         str(structure_path) if structure_path else None,
     )
     outputs = {str(key): str(value) for key, value in result.outputs.items()}
-    if fermi_metadata.get("path") is not None:
-        outputs["fermi_energy"] = str(fermi_metadata["path"])
+    if fermi_metadata.get("output_dir") is not None:
+        outputs["fermi_energy"] = str(fermi_metadata["output_dir"])
     report_path = Path(result.report_path)
     return HamkitRunResult(
         outputs=outputs,
@@ -545,22 +551,51 @@ def _run_hamkit_postprocess_local(
         electron_num=electron_num,
         fermi_energy_path=Path(str(fermi_metadata["path"])) if fermi_metadata.get("path") is not None else None,
         diagnostics=_load_hamkit_report_diagnostics(report_path),
+        errors=_load_hamkit_report_errors(report_path),
     )
 
 
-def _load_hamkit_report_diagnostics(report_path: Path | str | None) -> dict[str, Any] | None:
+def _load_hamkit_report_payload(report_path: Path | str | None) -> dict[str, Any] | None:
     if report_path in (None, ""):
         return None
     try:
         payload = json.loads(Path(str(report_path)).expanduser().read_text(encoding="utf-8"))
     except Exception:
         return None
-    if not isinstance(payload, dict):
+    if isinstance(payload, dict):
+        return payload
+    return None
+
+
+def _load_hamkit_report_diagnostics(report_path: Path | str | None) -> dict[str, Any] | None:
+    payload = _load_hamkit_report_payload(report_path)
+    if payload is None:
         return None
     diagnostics = payload.get("diagnostics")
     if isinstance(diagnostics, dict):
         return diagnostics
     return None
+
+
+def _load_hamkit_report_errors(report_path: Path | str | None) -> list[dict[str, Any]]:
+    payload = _load_hamkit_report_payload(report_path)
+    if payload is None:
+        return []
+    return _normalize_hamkit_error_records(payload.get("errors"))
+
+
+def _normalize_hamkit_error_records(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in value:
+        if isinstance(item, dict):
+            entry = {str(key): val for key, val in item.items()}
+        else:
+            entry = {"error": str(item)}
+        if entry:
+            out.append(entry)
+    return out
 
 
 def _run_hamkit_postprocess_subprocess(*, request: dict[str, Any], output_dir: Path) -> dict[str, Any]:
@@ -647,19 +682,7 @@ def _load_hamkit_subprocess_payload(result_path: Path) -> dict[str, Any] | None:
 
 def _normalize_hamkit_tasks(tasks: list[str]) -> list[str]:
     """Normalize task names while preserving user order."""
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in tasks:
-        task = str(raw).strip().lower().replace("-", "_")
-        if task == "dos":
-            task = "pdos"
-        elif task == "optical":
-            task = "optical_conductivity"
-        if not task or task in seen:
-            continue
-        out.append(task)
-        seen.add(task)
-    return out
+    return normalize_hamkit_tasks(tasks)
 
 
 def _configure_hamkit_top_level_options(cfg: Any, task_options: dict[str, Any]) -> None:
@@ -690,7 +713,14 @@ def _coerce_openmx_optpao_set(value: Any) -> Any:
 
 
 def _should_infer_electron_num_for_tasks(tasks: list[str]) -> bool:
-    return any(task in {"optical_conductivity", "polarization"} for task in tasks)
+    auto_occ_tasks = {
+        "optical_conductivity",
+        "polarization",
+        "jdos",
+        "shift_current",
+        "wilson_loop",
+    }
+    return any(normalize_hamkit_task_name(task) in auto_occ_tasks for task in tasks)
 
 
 def _infer_hamkit_electron_num(*, graph_data_path: Path, ham_type: str) -> int:
@@ -838,7 +868,7 @@ def _should_calculate_fermi_energy(tasks: list[str]) -> bool:
         "second_harmonic_generation",
         "shg",
     }
-    return any(task in fermi_reference_tasks for task in tasks)
+    return any(normalize_hamkit_task_name(task) in fermi_reference_tasks for task in tasks)
 
 
 def _apply_hamkit_fermi_energy(cfg: Any, fermi_energy: float) -> None:
@@ -978,10 +1008,15 @@ def _configure_hamkit_task_options(
 
 
 def _hamkit_option_section(task_options: dict[str, Any], name: str) -> dict[str, Any]:
-    value = task_options.get(name)
-    if isinstance(value, dict):
-        return {str(key).strip().replace("-", "_"): item for key, item in value.items()}
-    return {}
+    canonical_name = normalize_hamkit_task_name(name)
+    out: dict[str, Any] = {}
+    for raw_name, value in task_options.items():
+        if not isinstance(value, dict):
+            continue
+        if normalize_hamkit_task_name(raw_name) != canonical_name:
+            continue
+        out.update({str(key).strip().replace("-", "_"): item for key, item in value.items()})
+    return out
 
 
 def _has_hamkit_option(section: dict[str, Any], key: str) -> bool:
@@ -989,13 +1024,11 @@ def _has_hamkit_option(section: dict[str, Any], key: str) -> bool:
 
 
 def _apply_hamkit_auto_occ_band_defaults(cfg: Any, task_options: dict[str, Any], *, electron_num: int | None) -> None:
-    for section_name in ("optical_conductivity", "polarization"):
+    for section_name in ("optical_conductivity", "polarization", "jdos", "shift_current", "wilson_loop"):
         section_cfg = getattr(cfg, section_name, None)
         if section_cfg is None or not hasattr(section_cfg, "occ_band"):
             continue
         section = _hamkit_option_section(task_options, section_name)
-        if not section and section_name == "optical_conductivity":
-            section = _hamkit_option_section(task_options, "optical")
         explicit_occ = _has_hamkit_option(section, "occ_band")
         current = getattr(section_cfg, "occ_band", None)
         current_is_auto = isinstance(current, str) and current.strip().lower() == "auto"
@@ -1017,17 +1050,6 @@ def _derive_auto_occ_band(*, electron_num: int, nspin: int) -> int:
         return max(1, int(electron_num))
     raise ValueError(f"occ_band=auto is only supported for nspin=1 or nspin=4, got nspin={nspin}")
 
-
-_HAMKIT_OPTION_SECTION_ALIASES = {
-    "dos": "pdos",
-    "fatband": "fat_band",
-    "spintexture": "spin_texture",
-    "bandunfolding_spintexture": "bandunfolding_spin_texture",
-    "transport": "boltz_transport",
-    "mass": "effective_mass",
-    "chern": "chern_number",
-    "shg": "second_harmonic_generation",
-}
 
 _HAMKIT_INT_TUPLE2_FIELDS = {"band_range", "nbands"}
 _HAMKIT_FLOAT_TUPLE2_FIELDS = {"omega", "delta_mu_range", "temperature_range", "energy_range", "e_range"}
@@ -1092,8 +1114,7 @@ def _apply_hamkit_passthrough_task_options(
     for raw_name, raw_section in task_options.items():
         if not isinstance(raw_section, dict):
             continue
-        section_name = str(raw_name).strip().lower().replace("-", "_")
-        section_name = _HAMKIT_OPTION_SECTION_ALIASES.get(section_name, section_name)
+        section_name = normalize_hamkit_task_name(raw_name)
         if section_name in skip_sections:
             continue
         section_cfg = getattr(cfg, section_name, None)
@@ -1114,7 +1135,9 @@ def _coerce_hamkit_passthrough_value(attr: str, value: Any) -> Any:
     if attr == "fermi_energy":
         return _normalize_hamkit_fermi_guess(value)
     if isinstance(value, str) and value.strip().lower() == "auto" and attr in _HAMKIT_INT_FIELDS:
-        return "Auto"
+        if attr == "occ_band":
+            return "auto"
+        raise ValueError(f"{attr}=auto is not supported by Hambench")
     if attr in _HAMKIT_BOOL_FIELDS:
         return _coerce_bool(value)
     if attr in _HAMKIT_INT_FIELDS:
@@ -1418,38 +1441,6 @@ def _import_hamkit_symbols() -> dict[str, Any]:
             "PostprocessConfig": PostprocessConfig,
         }
 
-def _align_band_outputs_midgap(
-    *,
-    outputs: dict[str, str],
-    graph_data_path: Path,
-    ham_type: str,
-    nspin: int,
-) -> None:
-    band_dir_raw = outputs.get("band")
-    if not band_dir_raw:
-        return
-
-    band_dir = Path(band_dir_raw).resolve()
-    if not (band_dir / "band.dat").exists():
-        return
-
-    try:
-        from .prepare import load_graph_data_any
-
-        graph = load_graph_data_any(graph_data_path)
-        z = np.asarray(graph.get("z"), dtype=np.int64).reshape(-1)
-        if z.size == 0:
-            return
-        _rewrite_band_outputs_midgap(
-            band_dir,
-            z=z,
-            ham_type=ham_type,
-            nspin=nspin,
-        )
-    except Exception as exc:
-        logger.warning("hamkit band midgap alignment failed (%s)", exc)
-
-
 @lru_cache(maxsize=4)
 def _valence_map_for_ham_type(ham_type: str) -> dict[int, int]:
     ensure_local_deps_on_path()
@@ -1471,123 +1462,6 @@ def _count_valence_electrons(z: np.ndarray, ham_type: str) -> int:
     if missing:
         raise KeyError(f"missing valence electron mapping for atomic numbers: {missing} (ham_type={ham_type})")
     return int(sum(valence_map[int(item)] for item in atomic_numbers.tolist()))
-
-
-def _rewrite_band_outputs_midgap(
-    band_dir: Path,
-    *,
-    z: np.ndarray,
-    ham_type: str,
-    nspin: int,
-) -> float | None:
-    band_dir = Path(band_dir).resolve()
-    band_path = band_dir / "band.dat"
-    if not band_path.exists():
-        return None
-
-    eig = np.loadtxt(band_path)
-    eig = np.asarray(eig, dtype=np.float64)
-    if eig.ndim == 1:
-        eig = eig.reshape(-1, 1)
-    if eig.ndim != 2:
-        return None
-
-    kpoint_num, band_num = int(eig.shape[0]), int(eig.shape[1])
-    if kpoint_num <= 0 or band_num <= 1:
-        return None
-
-    electron_num = _count_valence_electrons(z=z, ham_type=ham_type)
-    electrons_per_band = 1 if int(nspin) == 2 else 2
-    occ_band = int(math.ceil(float(electron_num) / float(electrons_per_band)))
-    if not (1 <= occ_band < band_num):
-        raise ValueError(
-            f"invalid occ_band={occ_band} derived from electrons={electron_num} "
-            f"(nspin={nspin}, band_num={band_num})"
-        )
-
-    occupied = eig[:, :occ_band]
-    unoccupied = eig[:, occ_band:]
-    vbm = float(np.max(occupied))
-    cbm = float(np.min(unoccupied))
-    fermi_energy = 0.5 * (vbm + cbm)
-    gap = float(cbm - vbm)
-
-    info_lines = [
-        f"{'Fermi Energy (eV):':>31}{fermi_energy:10.4f}",
-        "",
-        f"{'Band gap (eV):':>31}{gap:10.4f}",
-        f"{'Eigenvalue of VBM (eV):':>31}{vbm:10.4f}",
-        f"{'Eigenvalue of CBM (eV):':>31}{cbm:10.4f}",
-    ]
-
-    kpt_path = band_dir / "kpt.dat"
-    if kpt_path.exists():
-        try:
-            kvec = np.loadtxt(kpt_path)
-            kvec = np.asarray(kvec, dtype=np.float64)
-            if kvec.ndim == 1:
-                kvec = kvec.reshape(1, -1)
-            if kvec.ndim == 2 and kvec.shape == (kpoint_num, 3):
-                tol = 1.0e-6
-                vbm_pos = np.column_stack(np.where(np.isclose(occupied, vbm, rtol=tol, atol=tol)))
-                cbm_pos = np.column_stack(np.where(np.isclose(unoccupied, cbm, rtol=tol, atol=tol)))
-                for idx, (ik, ib) in enumerate(vbm_pos.tolist(), start=1):
-                    k = np.asarray(kvec[int(ik)], dtype=np.float64)
-                    info_lines.append(
-                        " VBM "
-                        f"{idx} (band index and k coor):{int(ib):10d}"
-                        f" {k[0]:10.6f}{k[1]:10.6f}{k[2]:10.6f}"
-                    )
-                for idx, (ik, ib) in enumerate(cbm_pos.tolist(), start=1):
-                    k = np.asarray(kvec[int(ik)], dtype=np.float64)
-                    info_lines.append(
-                        " CBM "
-                        f"{idx} (band index and k coor):{int(ib) + occ_band:10d}"
-                        f" {k[0]:10.6f}{k[1]:10.6f}{k[2]:10.6f}"
-                    )
-        except Exception:
-            pass
-
-    (band_dir / "band_info.dat").write_text("\n".join(info_lines) + "\n", encoding="utf-8")
-    _rewrite_band_plot_script_fermi(band_dir=band_dir, fermi_energy=fermi_energy)
-    logger.info(
-        "band midgap alignment | dir=%s | electrons=%d | occ_band=%d | gap=%.4f eV | fermi_midgap=%.6f eV",
-        band_dir,
-        int(electron_num),
-        int(occ_band),
-        float(gap),
-        float(fermi_energy),
-    )
-    return float(fermi_energy)
-
-
-def _rewrite_band_plot_script_fermi(*, band_dir: Path, fermi_energy: float) -> None:
-    script_path = band_dir / "plot_band.py"
-    if not script_path.exists():
-        return
-
-    text = script_path.read_text(encoding="utf-8")
-    replacement = f"fermi_energy = {fermi_energy:.8f} # eV"
-    updated, count = re.subn(r"^fermi_energy\s*=\s*.*?#\s*eV\s*$", replacement, text, flags=re.M)
-    if count == 0:
-        updated, count = re.subn(r"^fermi_energy\s*=\s*.*?$", replacement, text, flags=re.M)
-    if count == 0:
-        return
-
-    script_path.write_text(updated, encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, script_path.name],
-        cwd=str(band_dir),
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        logger.warning(
-            "band plot regeneration failed after midgap alignment (rc=%d): %s",
-            int(result.returncode),
-            (result.stderr or result.stdout).strip(),
-        )
 
 
 def _to_torch(value: Any, key: str) -> Any:

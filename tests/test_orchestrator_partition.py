@@ -158,6 +158,53 @@ def test_reserve_best_partition_updates_gpu_count() -> None:
     assert updated["idle_gpus"] == 5
 
 
+def test_reserve_best_partition_prefers_requested_partition_when_available() -> None:
+    client = _FakeRedis()
+    client.hset(
+        "slurm_partition_status",
+        "auto-rich",
+        json.dumps(
+            {
+                "state": "aggregated",
+                "partition_type": GPU_PARTITION,
+                "idle_cpus": 128,
+                "total_cpus": 128,
+                "idle_gpus": 8,
+                "total_gpus": 8,
+            }
+        ),
+    )
+    client.hset(
+        "slurm_partition_status",
+        "8-4090",
+        json.dumps(
+            {
+                "state": "aggregated",
+                "partition_type": GPU_PARTITION,
+                "idle_cpus": 16,
+                "total_cpus": 16,
+                "idle_gpus": 1,
+                "total_gpus": 1,
+            }
+        ),
+    )
+
+    chosen = reserve_best_partition(
+        client,
+        ncpus=1,
+        gpus=1,
+        partition_type=GPU_PARTITION,
+        default_partition="8-4090",
+        require_available=True,
+    )
+
+    assert chosen == "8-4090"
+    requested = json.loads(client.hget("slurm_partition_status", "8-4090") or "{}")
+    other = json.loads(client.hget("slurm_partition_status", "auto-rich") or "{}")
+    assert requested["idle_gpus"] == 0
+    assert other["idle_gpus"] == 8
+
+
 def test_scan_slurm_partition_inventory_classifies_cpu_and_gpu(monkeypatch) -> None:
     class _Result:
         def __init__(self, stdout: str) -> None:

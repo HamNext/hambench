@@ -475,6 +475,22 @@ def _select_partition_name(
 
     requested_cpus = max(0, int(ncpus))
     requested_gpus = max(0, int(gpus))
+    preferred = list(_iter_preferred_partitions(preferred_partitions))
+    if preferred:
+        candidates_by_name = {str(item["name"]): item for item in filtered}
+        preferred_matches = [
+            candidates_by_name[name]
+            for name in preferred
+            if name in candidates_by_name
+        ]
+        for item in preferred_matches:
+            if int(item["idle_cpus"]) >= requested_cpus and int(item["idle_gpus"]) >= requested_gpus:
+                return str(item["name"])
+        if require_available:
+            return None
+        if preferred_matches:
+            return str(preferred_matches[0]["name"])
+
     satisfiable = [
         item
         for item in filtered
@@ -485,12 +501,6 @@ def _select_partition_name(
     if require_available:
         return None
 
-    preferred = list(_iter_preferred_partitions(preferred_partitions))
-    if preferred:
-        candidate_names = {str(item["name"]) for item in filtered}
-        for name in preferred:
-            if name in candidate_names:
-                return name
     return str(filtered[0]["name"])
 
 

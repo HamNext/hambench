@@ -26,11 +26,95 @@ def test_postprocess_hamkit_options_do_not_apply_metric_boltz_defaults() -> None
     assert "boltz_transport" not in options
 
 
+def test_parse_tasks_uses_shared_alias_and_deduplication() -> None:
+    assert ops._parse_tasks("dos,optical,transport,mass,chern,shg,band_structure,band") == [
+        "pdos",
+        "optical_conductivity",
+        "boltz_transport",
+        "effective_mass",
+        "chern_number",
+        "second_harmonic_generation",
+        "band",
+    ]
+
+
 def test_postprocess_hamkit_options_preserve_explicit_boltz_window_policy() -> None:
     options = ops._hamkit_postprocess_task_options(
         {"hamkit_task_options": {"boltz_transport": {"window_policy": "shrink"}}}
     )
     assert options["boltz_transport"]["window_policy"] == "shrink"
+
+
+def test_copy_hamkit_physics_output_dirs_persists_band_and_berry(tmp_path: Path) -> None:
+    source_root = tmp_path / "runtime"
+    band_dir = source_root / "Band"
+    berry_dir = source_root / "Berry"
+    chern_dir = source_root / "Chern_Num"
+    band_dir.mkdir(parents=True)
+    berry_dir.mkdir(parents=True)
+    (chern_dir / "plots").mkdir(parents=True)
+    (band_dir / "band.dat").write_text("band\n", encoding="utf-8")
+    (berry_dir / "berry_curvature.dat").write_text("berry\n", encoding="utf-8")
+    (chern_dir / "plots" / "chern.png").write_text("chern\n", encoding="utf-8")
+
+    copied = ops._copy_hamkit_physics_output_dirs(
+        {
+            "band": str(band_dir),
+            "berry": str(berry_dir),
+            "chern": str(chern_dir),
+            "fermi_energy": str(source_root / "Fermi_Energy"),
+        },
+        tmp_path / "persisted",
+        role="predicted",
+    )
+
+    assert set(copied) == {"hamkit_band", "hamkit_berry", "hamkit_chern_number"}
+    assert (tmp_path / "persisted" / "band" / "band.dat").read_text(encoding="utf-8") == "band\n"
+    assert (tmp_path / "persisted" / "berry" / "berry_curvature.dat").read_text(encoding="utf-8") == "berry\n"
+    assert (tmp_path / "persisted" / "chern_number" / "plots" / "chern.png").read_text(encoding="utf-8") == "chern\n"
+
+
+def test_copy_hamkit_physics_output_dirs_prefixes_dft_artifacts(tmp_path: Path) -> None:
+    source_root = tmp_path / "runtime"
+    band_dir = source_root / "Band"
+    band_dir.mkdir(parents=True)
+    (band_dir / "band.dat").write_text("dft\n", encoding="utf-8")
+
+    copied = ops._copy_hamkit_physics_output_dirs(
+        {"band": str(band_dir)},
+        tmp_path / "comparison",
+        role="dft",
+    )
+
+    assert set(copied) == {"hamkit_dft_band"}
+    assert (tmp_path / "comparison" / "band" / "dft" / "band.dat").read_text(encoding="utf-8") == "dft\n"
+
+
+def test_hamkit_error_records_are_exposed_as_failed_tasks() -> None:
+    errors = ops._hamkit_error_records(
+        [
+            {
+                "task": "chern",
+                "error": "Chern_Num failed",
+                "traceback": "traceback text",
+            }
+        ]
+    )
+
+    assert errors == [
+        {
+            "task": "chern_number",
+            "error": "Chern_Num failed",
+            "traceback": "traceback text",
+        }
+    ]
+    assert ops._hamkit_failed_tasks(errors) == [
+        {
+            "task": "chern_number",
+            "status": "failed",
+            "reason": "Chern_Num failed",
+        }
+    ]
 
 
 def test_postprocess_absorption_window_sets_optical_omega_from_dft_gap() -> None:

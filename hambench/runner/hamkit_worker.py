@@ -54,6 +54,7 @@ def main(argv: list[str] | None = None) -> int:
                     else None
                 ),
                 "diagnostics": result.diagnostics,
+                "errors": list(result.errors),
             },
         }
         result_path.write_text(json.dumps(response, indent=2, sort_keys=True), encoding="utf-8")

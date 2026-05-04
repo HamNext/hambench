@@ -8,12 +8,13 @@ normalized submit request format.
 """
 
 import json
+import shutil
 import tarfile
 import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from flask import Request
@@ -107,9 +108,9 @@ def extract_submit_request(request: Request, *, upload_root: Path) -> dict[str, 
         relative_path = str(item.get("relative_path") or "").strip()
         if not key or not relative_path:
             continue
-        resolved = (extract_dir / relative_path).resolve()
-        if not str(resolved).startswith(str(extract_dir.resolve())):
-            raise ValueError(f"invalid extracted path for key={key}: {relative_path}")
+        resolved = _resolve_relative_upload_path(extract_dir, relative_path)
+        if not resolved.exists():
+            raise ValueError(f"extracted upload path does not exist for key={key}: {relative_path}")
         config[key] = str(resolved)
 
     return {
@@ -156,12 +157,43 @@ def _write_archive(path: Path, uploads: list[tuple[str, Path]]) -> list[dict[str
 def _safe_extract_tar(archive_path: Path, target_dir: Path) -> None:
     """Safely extract a tar archive while preventing path traversal."""
     target_dir.mkdir(parents=True, exist_ok=True)
+    target_root = target_dir.resolve()
     with tarfile.open(archive_path, "r:gz") as tar:
         for member in tar.getmembers():
-            member_path = (target_dir / member.name).resolve()
-            if not str(member_path).startswith(str(target_dir.resolve())):
-                raise ValueError(f"unsafe tar member path: {member.name}")
-        try:
-            tar.extractall(target_dir, filter="data")
-        except TypeError:
-            tar.extractall(target_dir)
+            target = _resolve_tar_member_path(target_root, member.name)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if not member.isfile():
+                raise ValueError(f"unsupported tar member type: {member.name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = tar.extractfile(member)
+            if source is None:
+                raise ValueError(f"failed to read tar member: {member.name}")
+            with source, target.open("wb") as out:
+                shutil.copyfileobj(source, out)
+
+
+def _resolve_relative_upload_path(root: Path, relative_path: str) -> Path:
+    posix_path = PurePosixPath(relative_path)
+    if posix_path.is_absolute() or any(part in {"", ".", ".."} for part in posix_path.parts):
+        raise ValueError(f"invalid extracted relative path: {relative_path}")
+    resolved = root.resolve().joinpath(*posix_path.parts).resolve()
+    _require_path_under_root(resolved, root.resolve(), label=relative_path)
+    return resolved
+
+
+def _resolve_tar_member_path(root: Path, member_name: str) -> Path:
+    posix_path = PurePosixPath(member_name)
+    if posix_path.is_absolute() or any(part in {"", ".", ".."} for part in posix_path.parts):
+        raise ValueError(f"unsafe tar member path: {member_name}")
+    resolved = root.joinpath(*posix_path.parts).resolve()
+    _require_path_under_root(resolved, root, label=member_name)
+    return resolved
+
+
+def _require_path_under_root(path: Path, root: Path, *, label: str) -> None:
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"path escapes extraction root: {label}") from exc

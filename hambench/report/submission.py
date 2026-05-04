@@ -219,6 +219,7 @@ def _build_case_report(case_entry: Mapping[str, Any], workflow: Mapping[str, Any
         status = "failed"
 
     errors = _normalize_messages(details.get("errors"))
+    errors.extend(_postprocess_hamkit_error_messages(results))
     if status != "success" and not errors and failure_payload:
         errors.append(
             {
@@ -391,6 +392,32 @@ def _requested_hamkit_tasks(
     if not tasks:
         tasks = sorted(_completed_postprocess_tasks(results, artifacts))
     return set(tasks)
+
+
+def _postprocess_hamkit_error_messages(results: Mapping[str, Any]) -> list[dict[str, str]]:
+    postprocess = _mapping(results.get("postprocess"))
+    messages: list[dict[str, str]] = []
+    for field, source_label in (
+        ("hamkit_errors", "predicted"),
+        ("hamkit_dft_errors", "dft"),
+    ):
+        raw_errors = postprocess.get(field)
+        if not isinstance(raw_errors, (list, tuple)):
+            continue
+        for item in raw_errors:
+            if isinstance(item, Mapping):
+                task = str(item.get("task") or "unknown").strip() or "unknown"
+                message = str(item.get("error") or item.get("message") or "HamKit task failed")
+            else:
+                task = "unknown"
+                message = str(item)
+            messages.append(
+                {
+                    "stage": "4/4: postprocess",
+                    "message": f"HamKit {source_label} task {task} failed: {message}",
+                }
+            )
+    return messages
 
 
 def _completed_postprocess_tasks(results: Mapping[str, Any], artifacts: Mapping[str, Any]) -> set[str]:

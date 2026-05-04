@@ -6,7 +6,6 @@ from pathlib import Path
 import numpy as np
 
 from hambench.report.writer import write_run_report
-from hambench.runner.adapters import _rewrite_band_outputs_midgap
 from hambench.runner.pipeline import (
     _compute_band_comparison_limits,
     _compare_with_dft_absorption,
@@ -631,63 +630,6 @@ def test_compute_band_comparison_limits_ignores_high_energy_outlier() -> None:
     lower, upper = _compute_band_comparison_limits(pred, dft)
     assert np.isclose(lower, -3.0)
     assert np.isclose(upper, 3.0)
-
-
-def test_rewrite_band_outputs_midgap_updates_band_files(tmp_path: Path) -> None:
-    band_dir = tmp_path / "Out" / "Band_Structure"
-    band_dir.mkdir(parents=True, exist_ok=True)
-
-    bands = np.asarray(
-        [
-            [-6.0, -2.0, -1.0, -0.20, 0.30, 0.90],
-            [-5.9, -2.1, -1.1, -0.10, 0.40, 1.00],
-            [-6.1, -2.2, -0.9, -0.05, 0.50, 1.10],
-        ],
-        dtype=np.float64,
-    )
-    np.savetxt(band_dir / "band.dat", bands)
-    np.savetxt(
-        band_dir / "kpt.dat",
-        np.asarray(
-            [
-                [0.0, 0.0, 0.0],
-                [0.5, 0.0, 0.5],
-                [1.0, 0.0, 0.0],
-            ],
-            dtype=np.float64,
-        ),
-    )
-    (band_dir / "plot_band.py").write_text(
-        "\n".join(
-            [
-                "from pathlib import Path",
-                "fermi_energy = 0.00000000 # eV",
-                "Path('band.pdf').write_text(f'{fermi_energy:.8f}', encoding='utf-8')",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    fermi_energy = _rewrite_band_outputs_midgap(
-        band_dir,
-        z=np.asarray([14, 14], dtype=np.int64),
-        ham_type="openmx",
-        nspin=1,
-    )
-
-    assert fermi_energy is not None
-    assert abs(float(fermi_energy) - 0.125) < 1.0e-8
-
-    band_info = (band_dir / "band_info.dat").read_text(encoding="utf-8")
-    assert "Fermi Energy (eV):" in band_info
-    assert "0.1250" in band_info
-    assert "Band gap (eV):" in band_info
-    assert "0.3500" in band_info
-
-    plot_script = (band_dir / "plot_band.py").read_text(encoding="utf-8")
-    assert "fermi_energy = 0.12500000 # eV" in plot_script
-    assert (band_dir / "band.pdf").read_text(encoding="utf-8") == "0.12500000"
 
 
 def test_compare_with_dft_dos_uses_relative_fermi_grid(tmp_path: Path) -> None:

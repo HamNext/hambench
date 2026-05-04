@@ -1199,6 +1199,20 @@ def _render_case_artifacts(
                 "",
             ]
         )
+    data_links: list[str] = []
+    for label, key in data_keys:
+        copied = _copy_artifact(artifacts.get(key), data_dir, prefix=prefix, key=key)
+        if copied is None:
+            continue
+        rel_path = _relative_tex_path(copied, data_dir.parent)
+        data_links.append(rf"\href{{{_latex_path(rel_path)}}}{{{_latex_escape(label)}}}")
+    if data_links:
+        parts.extend(
+            [
+                r"\noindent\textbf{Data artifacts:} " + "; ".join(data_links) + r".",
+                "",
+            ]
+        )
     return "\n".join(parts) if parts else "No representative figures are available."
 
 

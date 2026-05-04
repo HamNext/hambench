@@ -176,6 +176,41 @@ def test_prepare_submit_payload_accepts_infer_partition(tmp_path: Path) -> None:
     assert payload["infer_partition"] == "8-4090"
 
 
+def test_prepare_submit_payload_accepts_md_options(tmp_path: Path) -> None:
+    payload = _prepare_submit_payload(
+        {
+            "mode": "predict",
+            "structures": "POSCAR",
+            "model": "model.hamnet.pt",
+            "out": "out",
+            "molecular_dynamics": True,
+            "md_temperature_values": "300, 325.5",
+            "md_timestep_fs": "1.5",
+            "md_warmup_steps": "50",
+            "md_snapshot_interval_steps": "10",
+            "md_snapshot_count": "2",
+            "md_seed_base": "7",
+            "md_lammps_exec": "bin/lmp",
+            "md_potential_model": "models/mace.pt",
+            "md_activate_command": "source activate md",
+            "md_pythonpath": "/tmp/md-python",
+        },
+        base_dir=tmp_path,
+    )
+
+    assert payload["molecular_dynamics"] is True
+    assert payload["md_temperature_values"] == [300.0, 325.5]
+    assert payload["md_timestep_fs"] == 1.5
+    assert payload["md_warmup_steps"] == 50
+    assert payload["md_snapshot_interval_steps"] == 10
+    assert payload["md_snapshot_count"] == 2
+    assert payload["md_seed_base"] == 7
+    assert payload["md_lammps_exec"] == str((tmp_path / "bin" / "lmp").resolve())
+    assert payload["md_potential_model"] == str((tmp_path / "models" / "mace.pt").resolve())
+    assert payload["md_activate_command"] == "source activate md"
+    assert payload["md_pythonpath"] == "/tmp/md-python"
+
+
 def test_cli_submit_posts_resolved_run_config(tmp_path: Path, monkeypatch, capsys) -> None:
     poscar_path = tmp_path / "POSCAR"
     poscar_path.write_text("Si\n", encoding="utf-8")
@@ -668,6 +703,7 @@ def test_prepare_submit_payload_accepts_openmx_dft_train_without_scf_iter(tmp_pa
         ("openmx_ncpus", 8),
         ("prepare_ntasks", 1),
         ("molecular_dynamics", False),
+        ("md_snapshot_count", 1),
     ],
 )
 def test_prepare_submit_payload_rejects_openmx_dft_with_unsupported_options(

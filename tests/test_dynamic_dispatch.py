@@ -339,3 +339,89 @@ def test_process_infer_retryable_cuda_oom_requeues_without_failure(tmp_path: Pat
     assert not (workdir / "status" / "FAILURE.json").exists()
 
     sys.modules.pop("hambench.orchestrator.tasks", None)
+
+
+def test_process_infer_retryable_cuda_oom_fails_after_retry_limit(tmp_path: Path, monkeypatch) -> None:
+    tasks = _import_tasks(tmp_path, monkeypatch)
+    tasks.CONFIG.workflow["max_infer_retries"] = 0
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(tasks, "redis_client", fake_redis)
+
+    workdir = tmp_path / "case"
+    workdir.mkdir()
+    service = {
+        "service_id": "svc-oom",
+        "service_key": "key-oom",
+        "status": "ready",
+        "partition": "8-4090",
+        "gpus": 1,
+    }
+    data = {
+        "task_id": "task-oom",
+        "status": "submitted_to_infer",
+        "created_at": 1.0,
+        "updated_at": 1.0,
+        "workflow_params": {"mode": "predict"},
+        "workdir": str(workdir),
+        "results": {},
+        "artifacts": {},
+        "status_log": [],
+        "stage_jobs": {"infer": {"state": "running"}},
+        "infer_job_id": "hot-job-1",
+        "infer_job_backend": "hot_infer",
+        "hot_infer_service": dict(service),
+    }
+    fake_redis.hset(tasks.QUEUE_INFER_WAITING, "task-oom", json.dumps(data))
+    fake_redis.set(tasks.RUNNING_INFER_JOBS, "1")
+
+    monkeypatch.setattr(
+        tasks,
+        "_get_infer_job_status",
+        lambda payload: {
+            "state": "retry",
+            "service": dict(service),
+            "result": {
+                "status": "retry",
+                "retryable": True,
+                "reason": "cuda_oom_singleton_requeued",
+                "error": "CUDA out of memory",
+                "num_edges": 1024,
+            },
+        },
+    )
+
+    processed = tasks._process_infer_waiting_tasks()
+
+    assert processed == 1
+    assert fake_redis.get(tasks.RUNNING_INFER_JOBS) == "0"
+    assert not fake_redis.hexists(tasks.QUEUE_INFER_WAITING, "task-oom")
+    completed = json.loads(fake_redis.hget(tasks.QUEUE_COMPLETED, "task-oom"))
+    assert completed["status"] == "failed"
+    assert completed["infer_retry"]["count"] == 1
+    assert "infer retry limit exceeded" in completed["errors"][-1]["message"]
+    assert (workdir / "status" / "FAILURE.json").exists()
+
+    sys.modules.pop("hambench.orchestrator.tasks", None)
+
+
+def test_resolve_stage_execution_honors_pinned_partition(tmp_path: Path, monkeypatch) -> None:
+    tasks = _import_tasks(tmp_path, monkeypatch)
+    captured: dict[str, object] = {}
+
+    def fake_select_partition_for_resources(**kwargs):
+        captured.update(kwargs)
+        return str(kwargs.get("default_partition") or "auto-selected")
+
+    monkeypatch.setattr(tasks, "select_partition_for_resources", fake_select_partition_for_resources)
+
+    options = tasks._resolve_stage_execution(
+        {"infer_partition": "8-4090"},
+        stage="infer",
+        ncpus_hint=1,
+    )
+
+    assert options["partition"] == "8-4090"
+    assert captured["default_partition"] == "8-4090"
+    assert captured["require_available"] is True
+
+    sys.modules.pop("hambench.orchestrator.tasks", None)

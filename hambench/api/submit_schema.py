@@ -10,8 +10,25 @@ import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from ..hamkit_tasks import normalize_hamkit_tasks
+
 
 HAMNET_ARTIFACT_SUFFIX = ".hamnet.pt"
+
+MD_SUBMIT_CONFIG_KEYS = frozenset(
+    {
+        "md_temperature_values",
+        "md_timestep_fs",
+        "md_warmup_steps",
+        "md_snapshot_interval_steps",
+        "md_snapshot_count",
+        "md_seed_base",
+        "md_lammps_exec",
+        "md_potential_model",
+        "md_activate_command",
+        "md_pythonpath",
+    }
+)
 
 
 ALLOWED_SUBMIT_CONFIG_KEYS = frozenset(
@@ -31,7 +48,7 @@ ALLOWED_SUBMIT_CONFIG_KEYS = frozenset(
         "hamkit_task_options",
         "infer_partition",
     }
-)
+) | MD_SUBMIT_CONFIG_KEYS
 REQUIRED_SUBMIT_CONFIG_KEYS = ("mode", "structures", "out")
 ALLOWED_SUBMIT_REQUEST_KEYS = frozenset({"config", "upload_dir"})
 OPENMX_DFT_FORBIDDEN_CONFIG_KEYS = (
@@ -40,6 +57,7 @@ OPENMX_DFT_FORBIDDEN_CONFIG_KEYS = (
     "openmx_ncpus",
     "prepare_ntasks",
     "molecular_dynamics",
+    *tuple(sorted(MD_SUBMIT_CONFIG_KEYS)),
 )
 
 
@@ -99,6 +117,7 @@ def normalize_submit_config(
             config.get("molecular_dynamics", False),
             field="molecular_dynamics",
         )
+        _normalize_md_submit_options(config, normalized, base_dir=base_dir)
 
     openmx_scf_max_iter: int | None = None
     if config.get("openmx_scf_max_iter") not in (None, ""):
@@ -121,7 +140,11 @@ def normalize_submit_config(
             minimum=1,
         )
     if config.get("hamkit_tasks") not in (None, ""):
-        normalized["hamkit_tasks"] = _normalize_task_list(config["hamkit_tasks"], field="hamkit_tasks")
+        normalized["hamkit_tasks"] = normalize_hamkit_tasks(
+            config["hamkit_tasks"],
+            allow_empty=False,
+            field="hamkit_tasks",
+        )
     if config.get("hamkit_task_options") not in (None, ""):
         normalized["hamkit_task_options"] = _as_mapping(
             config["hamkit_task_options"],
@@ -239,6 +262,63 @@ def _coerce_int(value: Any, *, field: str, minimum: int) -> int:
     return parsed
 
 
+def _coerce_float(value: Any, *, field: str, minimum: float | None = None) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid float value for {field}: {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid float value for {field}: {value!r}") from exc
+    if minimum is not None and parsed < minimum:
+        raise ValueError(f"{field} must be >= {minimum:g}")
+    return parsed
+
+
+def _normalize_md_submit_options(
+    config: Mapping[str, Any],
+    normalized: dict[str, Any],
+    *,
+    base_dir: Path | None,
+) -> None:
+    if config.get("md_temperature_values") not in (None, ""):
+        normalized["md_temperature_values"] = _normalize_float_list(
+            config["md_temperature_values"],
+            field="md_temperature_values",
+        )
+    if config.get("md_timestep_fs") not in (None, ""):
+        normalized["md_timestep_fs"] = _coerce_float(
+            config["md_timestep_fs"],
+            field="md_timestep_fs",
+            minimum=0.0,
+        )
+    for field, minimum in (
+        ("md_warmup_steps", 0),
+        ("md_snapshot_interval_steps", 1),
+        ("md_snapshot_count", 1),
+        ("md_seed_base", 0),
+    ):
+        if config.get(field) not in (None, ""):
+            normalized[field] = _coerce_int(config[field], field=field, minimum=minimum)
+    for field in ("md_lammps_exec", "md_potential_model"):
+        if config.get(field) not in (None, ""):
+            normalized[field] = str(_resolve_path(config[field], base_dir=base_dir))
+    for field in ("md_activate_command", "md_pythonpath"):
+        if config.get(field) not in (None, ""):
+            normalized[field] = str(config[field]).strip()
+
+
+def _normalize_float_list(value: Any, *, field: str) -> list[float]:
+    if isinstance(value, str):
+        raw_values = [item.strip() for item in value.split(",") if item.strip()]
+    elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        raw_values = list(value)
+    else:
+        raise ValueError(f"{field} must be a comma-separated string or YAML list")
+    if not raw_values:
+        raise ValueError(f"{field} must contain at least one value")
+    return [_coerce_float(item, field=field, minimum=0.0) for item in raw_values]
+
+
 def _normalize_supercell(value: Any) -> list[int]:
     if value in (None, ""):
         return [1, 1, 1]
@@ -251,29 +331,6 @@ def _normalize_supercell(value: Any) -> list[int]:
         _coerce_int(value[1], field="supercell[1]", minimum=1),
         _coerce_int(value[2], field="supercell[2]", minimum=1),
     ]
-
-
-def _normalize_task_list(value: Any, *, field: str) -> list[str]:
-    if isinstance(value, str):
-        tasks = [item.strip() for item in value.split(",") if item.strip()]
-    elif isinstance(value, Sequence):
-        tasks = [str(item).strip() for item in value if str(item).strip()]
-    else:
-        raise ValueError(f"{field} must be a comma-separated string or YAML list")
-    if not tasks:
-        raise ValueError(f"{field} must contain at least one task")
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in tasks:
-        task = raw.lower().replace("-", "_")
-        if task == "dos":
-            task = "pdos"
-        elif task == "optical":
-            task = "optical_conductivity"
-        if task not in seen:
-            out.append(task)
-            seen.add(task)
-    return out
 
 
 def _normalize_mode(value: Any) -> str:

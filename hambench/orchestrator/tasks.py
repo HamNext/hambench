@@ -29,6 +29,7 @@ from ..cluster.partition import (
     select_partition_for_resources,
     update_slurm_partition_status_cache,
 )
+from ..hamkit_tasks import normalize_hamkit_task_name, normalize_hamkit_tasks
 from ..integrations.hamnet import get_hamnet_schema_version
 from ..md import (
     MD_FAILURE_FILENAME,
@@ -2010,11 +2011,9 @@ def _build_postprocess_payload(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _hamkit_tasks_need_orbital_structure(tasks: list[str]) -> bool:
-    orbital_tasks = {"pdos", "fat_band", "fatband", "bandunfolding", "bandunfolding_spin_texture", "polarization"}
+    orbital_tasks = {"pdos", "fat_band", "bandunfolding", "bandunfolding_spin_texture", "polarization"}
     for raw in tasks:
-        task = str(raw).strip().lower().replace("-", "_")
-        if task == "dos":
-            task = "pdos"
+        task = normalize_hamkit_task_name(raw)
         if task in orbital_tasks:
             return True
     return False
@@ -2347,6 +2346,20 @@ def _requeue_infer_task_after_retry(
             if key in result
         }
     data["infer_retry"] = retry_meta
+    max_retries = _max_infer_retries()
+    if int(retry_meta["count"]) > max_retries:
+        _clear_stage_submission_fields(data, stage="infer")
+        _mark_task_failed(
+            task_id,
+            queue_name=QUEUE_INFER_WAITING,
+            data=data,
+            stage_name="2/4: infer",
+            error=(
+                "infer retry limit exceeded after "
+                f"{max_retries} retry attempt(s): {reason}"
+            ),
+        )
+        return
     data["status"] = "queued_for_infer"
     data["updated_at"] = time.time()
     _clear_stage_submission_fields(data, stage="infer")
@@ -2358,6 +2371,13 @@ def _requeue_infer_task_after_retry(
         }
     )
     _store_task(QUEUE_INFER_WAITING, task_id, data)
+
+
+def _max_infer_retries() -> int:
+    try:
+        return max(0, int(CONFIG.workflow.get("max_infer_retries", 3)))
+    except Exception:
+        return 3
 
 
 def _infer_public_state(data: dict[str, Any]) -> str:
@@ -2425,12 +2445,22 @@ def _attach_hot_infer_service_to_task(task_id: str, *, service: dict[str, Any] |
 def _resolve_stage_execution(workflow_params: dict[str, Any], *, stage: str, ncpus_hint: int) -> dict[str, Any]:
     slurm_options = _stage_slurm_options(workflow_params, stage=stage, ncpus_hint=ncpus_hint)
     reserve_cpus = max(1, int(slurm_options.get("ntasks", 1)) * int(slurm_options.get("cpus_per_task", 1)))
-    slurm_options["partition"] = select_partition_for_resources(
-        ncpus=reserve_cpus,
-        gpus=int(slurm_options.get("gpus", 0)),
-        redis_client=redis_client,
-        require_available=True,
-    )
+    requested_partition = str(slurm_options.get("partition") or "auto").strip()
+    if requested_partition.lower() == "auto":
+        slurm_options["partition"] = select_partition_for_resources(
+            ncpus=reserve_cpus,
+            gpus=int(slurm_options.get("gpus", 0)),
+            redis_client=redis_client,
+            require_available=True,
+        )
+    else:
+        slurm_options["partition"] = select_partition_for_resources(
+            ncpus=reserve_cpus,
+            gpus=int(slurm_options.get("gpus", 0)),
+            redis_client=redis_client,
+            default_partition=requested_partition,
+            require_available=True,
+        )
     return slurm_options
 
 
@@ -3537,10 +3567,4 @@ def _normalize_keys(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _as_task_list(value: Any) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    if isinstance(value, (list, tuple)):
-        return [str(item).strip() for item in value if str(item).strip()]
-    return [str(value).strip()]
+    return normalize_hamkit_tasks(value, allow_scalar=True)
