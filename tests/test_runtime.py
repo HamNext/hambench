@@ -61,25 +61,14 @@ def test_runtime_stop_cancels_bundle_and_hot_infer(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr("hambench.orchestrator.runtime.subprocess.run", fake_run)
     monkeypatch.setattr("hambench.orchestrator.runtime.cancel_stage_jobs", lambda **kwargs: ["45679", "45680"])
     monkeypatch.setattr("hambench.orchestrator.runtime.cancel_hot_infer_services", lambda _path: ["56789"])
-    monkeypatch.setattr(
-        "hambench.orchestrator.runtime.list_current_user_jobs",
-        lambda: [
-            QueuedSlurmJob(job_id="67890", name="hbstage_md_deadbeef", state="RUNNING", workdir=str(Path(__file__).resolve().parents[2])),
-            QueuedSlurmJob(job_id="67891", name="random_job", state="RUNNING", workdir=str(Path(__file__).resolve().parents[2])),
-            QueuedSlurmJob(job_id="67892", name="hbstage_md_otherproj", state="RUNNING", workdir=str(tmp_path)),
-        ],
-    )
 
     result = stop_runtime()
 
     assert result["status"] == "stopped"
     assert ["scancel", "45678"] in cancelled
-    assert ["scancel", "67890"] in cancelled
-    assert ["scancel", "67892"] not in cancelled
     assert "45679" in result["cancelled_jobs"]
     assert "45680" in result["cancelled_jobs"]
     assert "56789" in result["cancelled_jobs"]
-    assert "67890" in result["cancelled_jobs"]
 
 
 def test_runtime_start_preserves_existing_state_dir(tmp_path: Path, monkeypatch) -> None:
@@ -190,3 +179,55 @@ def test_runtime_purge_removes_runtime_dir(tmp_path: Path, monkeypatch) -> None:
 
     assert result["status"] == "purged"
     assert runtime_dir.exists() is False
+
+
+def test_runtime_stop_does_not_cancel_untracked_same_repo_stage_jobs(tmp_path: Path, monkeypatch) -> None:
+    runtime_dir = tmp_path / ".hambench_runtime"
+    backend_dir = runtime_dir / "backend"
+    backend_dir.mkdir(parents=True, exist_ok=True)
+    state_path = backend_dir / "backend_state.json"
+    state_path.write_text(
+        json.dumps({"mode": "slurm_bundle", "bundle": {"job_id": "45678"}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HAMBENCH_RUNTIME_DIR", str(runtime_dir))
+
+    cancelled: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs):
+        cancelled.append(list(command))
+
+        class _Result:
+            returncode = 0
+
+        return _Result()
+
+    monkeypatch.setattr("hambench.orchestrator.runtime.subprocess.run", fake_run)
+    monkeypatch.setattr("hambench.orchestrator.runtime.cancel_stage_jobs", lambda **kwargs: [])
+    monkeypatch.setattr("hambench.orchestrator.runtime.cancel_hot_infer_services", lambda _path: [])
+    monkeypatch.setattr(
+        "hambench.orchestrator.runtime.list_current_user_jobs",
+        lambda: [
+            QueuedSlurmJob(
+                job_id="67890",
+                name="hbstage_md_deadbeef",
+                state="RUNNING",
+                workdir=str(Path(__file__).resolve().parents[2]),
+            ),
+            QueuedSlurmJob(
+                job_id="67891",
+                name="hb_infer_deadbeef",
+                state="RUNNING",
+                workdir=str(Path(__file__).resolve().parents[2]),
+            ),
+        ],
+    )
+
+    result = stop_runtime()
+
+    assert result["status"] == "stopped"
+    assert ["scancel", "45678"] in cancelled
+    assert ["scancel", "67890"] not in cancelled
+    assert ["scancel", "67891"] not in cancelled
+    assert "67890" not in result["cancelled_jobs"]
+    assert "67891" not in result["cancelled_jobs"]

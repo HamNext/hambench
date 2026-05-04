@@ -121,6 +121,9 @@ def extract_submit_request(request: Request, *, upload_root: Path) -> dict[str, 
 def _collect_uploads(config: dict[str, Any]) -> list[tuple[str, Path]]:
     """Collect local paths that must be bundled and uploaded with the request."""
     uploads: list[tuple[str, Path]] = []
+    input_source = str(config.get("input_source") or "structure").strip().lower()
+    if input_source == "openmx_dft":
+        return uploads
     for key in UPLOAD_KEYS:
         value = config.get(key)
         if value in (None, ""):

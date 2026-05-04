@@ -179,7 +179,6 @@ def _cancel_runtime_jobs(layout: RuntimeLayout) -> dict[str, Any]:
     )
     hot_cancelled = cancel_hot_infer_services(layout.state_dir / "hot_infer")
     cancelled.extend(hot_cancelled)
-    cancelled.extend(_cancel_project_stage_jobs(layout, existing_job_ids=cancelled))
     layout.backend_state_path.unlink(missing_ok=True)
     layout.server_info_path.unlink(missing_ok=True)
     (layout.backend_dir / "bundle_state.json").unlink(missing_ok=True)
@@ -225,6 +224,7 @@ def _write_runtime_config(layout: RuntimeLayout) -> None:
                 "bind_host": "0.0.0.0",
                 "startup_timeout": float(os.environ.get("HAMBENCH_HOT_INFER_STARTUP_TIMEOUT", "300")),
                 "request_timeout": float(os.environ.get("HAMBENCH_HOT_INFER_REQUEST_TIMEOUT", "60")),
+                "status_timeout": float(os.environ.get("HAMBENCH_HOT_INFER_STATUS_TIMEOUT", "5")),
                 "idle_ttl_sec": float(os.environ.get("HAMBENCH_HOT_INFER_IDLE_TTL_SEC", "1800")),
                 "max_startup_age_sec": float(
                     os.environ.get(

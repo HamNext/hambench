@@ -352,6 +352,257 @@ def test_process_train_submissions_marks_completed_after_train_success(tmp_path:
     assert payload["last_model_path"].endswith("last.hamnet.pt")
 
 
+def test_process_predict_submissions_marks_completed_and_writes_report(tmp_path: Path, monkeypatch) -> None:
+    tasks = _import_tasks_with_fake_redis(tmp_path, monkeypatch)
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(tasks, "redis_client", fake_redis)
+    monkeypatch.setattr(tasks, "WORKFLOW_SNAPSHOT_DIR", tmp_path / "workflow_state")
+
+    out_dir = tmp_path / "out"
+    case_dir = out_dir / "cases" / "case_00"
+    (case_dir / "status").mkdir(parents=True, exist_ok=True)
+    (case_dir / "POSCAR").write_text("Si\n1.0\n1 0 0\n0 1 0\n0 0 1\nSi\n1\nDirect\n0 0 0\n", encoding="utf-8")
+    success_payload = {
+        "stage_code": "SUCCESS",
+        "artifacts": {
+            "structure": str(case_dir / "POSCAR"),
+        },
+        "results": {
+            "prepare": {
+                "case_id": "case_00",
+            },
+            "postprocess": {
+                "tasks": [],
+            },
+        },
+    }
+    (case_dir / "status" / "SUCCESS.json").write_text(
+        json.dumps(success_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    submission = {
+        "id": "sub-predict-done",
+        "kind": "submission",
+        "workflow_ids": ["wf-0"],
+        "cases": [
+            {
+                "case_id": "case_00",
+                "source_path": str(case_dir / "POSCAR"),
+                "workdir": str(case_dir),
+                "workflow_id": "wf-0",
+            }
+        ],
+        "config": {
+            "mode": "predict",
+            "out": str(out_dir),
+        },
+    }
+    _write_submission_snapshot(tasks, submission)
+
+    tasks._store_task(
+        tasks.QUEUE_COMPLETED,
+        "wf-0",
+        {
+            "task_id": "wf-0",
+            "workdir": str(case_dir),
+            "status": "completed",
+            "status_log": [],
+            "results": success_payload["results"],
+            "artifacts": success_payload["artifacts"],
+            "workflow_params": {
+                "mode": "predict",
+                "submission_id": "sub-predict-done",
+                "case_id": "case_00",
+            },
+        },
+    )
+
+    processed = tasks._process_predict_submissions()
+
+    assert processed == 1
+    payload = json.loads((Path(tasks.CONFIG.state_dir) / "submissions" / "sub-predict-done.json").read_text(encoding="utf-8"))
+    assert payload["state"] == "success"
+    assert payload["summary"] == {"total": 1, "queued": 0, "running": 0, "success": 1, "failed": 0, "interrupted": 0}
+    assert Path(payload["report_json"]).exists()
+    assert Path(payload["report_md"]).exists()
+    assert (out_dir / "latex_report" / "report.tex").exists()
+
+
+def test_process_predict_submissions_waits_for_all_cases_before_partial_failed_report(
+    tmp_path: Path, monkeypatch
+) -> None:
+    tasks = _import_tasks_with_fake_redis(tmp_path, monkeypatch)
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(tasks, "redis_client", fake_redis)
+    monkeypatch.setattr(tasks, "WORKFLOW_SNAPSHOT_DIR", tmp_path / "workflow_state")
+
+    out_dir = tmp_path / "out"
+    failed_case_dir = out_dir / "cases" / "case_failed"
+    running_case_dir = out_dir / "cases" / "case_running"
+    for case_dir in (failed_case_dir, running_case_dir):
+        (case_dir / "status").mkdir(parents=True, exist_ok=True)
+        (case_dir / "POSCAR").write_text("Si\n1.0\n1 0 0\n0 1 0\n0 0 1\nSi\n1\nDirect\n0 0 0\n", encoding="utf-8")
+
+    submission = {
+        "id": "sub-predict-partial",
+        "kind": "submission",
+        "workflow_ids": ["wf-failed", "wf-running"],
+        "cases": [
+            {
+                "case_id": "case_failed",
+                "source_path": str(failed_case_dir / "POSCAR"),
+                "workdir": str(failed_case_dir),
+                "workflow_id": "wf-failed",
+            },
+            {
+                "case_id": "case_running",
+                "source_path": str(running_case_dir / "POSCAR"),
+                "workdir": str(running_case_dir),
+                "workflow_id": "wf-running",
+            },
+        ],
+        "config": {
+            "mode": "predict",
+            "out": str(out_dir),
+        },
+    }
+    _write_submission_snapshot(tasks, submission)
+
+    tasks._store_task(
+        tasks.QUEUE_COMPLETED,
+        "wf-failed",
+        {
+            "task_id": "wf-failed",
+            "workdir": str(failed_case_dir),
+            "status": "failed",
+            "status_log": [],
+            "errors": [{"stage": "2/4: infer", "message": "infer failed"}],
+            "results": {},
+            "artifacts": {"structure": str(failed_case_dir / "POSCAR")},
+            "workflow_params": {
+                "mode": "predict",
+                "submission_id": "sub-predict-partial",
+                "case_id": "case_failed",
+            },
+        },
+    )
+    tasks._store_task(
+        tasks.QUEUE_POST_WAITING,
+        "wf-running",
+        {
+            "task_id": "wf-running",
+            "workdir": str(running_case_dir),
+            "status": "submitted_to_postprocess",
+            "status_log": [],
+            "results": {},
+            "artifacts": {"structure": str(running_case_dir / "POSCAR")},
+            "workflow_params": {
+                "mode": "predict",
+                "submission_id": "sub-predict-partial",
+                "case_id": "case_running",
+            },
+        },
+    )
+
+    processed = tasks._process_predict_submissions()
+
+    assert processed == 1
+    payload = json.loads((Path(tasks.CONFIG.state_dir) / "submissions" / "sub-predict-partial.json").read_text(encoding="utf-8"))
+    assert payload["state"] == "partial_failed"
+    assert payload["summary"] == {"total": 2, "queued": 0, "running": 1, "success": 0, "failed": 1, "interrupted": 0}
+    assert "report_json" not in payload
+    assert "report_md" not in payload
+    assert payload.get("report_status") != "pending"
+
+    success_payload = {
+        "stage_code": "SUCCESS",
+        "artifacts": {"structure": str(running_case_dir / "POSCAR")},
+        "results": {
+            "prepare": {"case_id": "case_running"},
+            "postprocess": {"tasks": []},
+        },
+    }
+    (running_case_dir / "status" / "SUCCESS.json").write_text(
+        json.dumps(success_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    running_payload = json.loads(fake_redis.hget(tasks.QUEUE_POST_WAITING, "wf-running") or "{}")
+    fake_redis.hdel(tasks.QUEUE_POST_WAITING, "wf-running")
+    running_payload["status"] = "completed"
+    running_payload["results"] = success_payload["results"]
+    running_payload["artifacts"] = success_payload["artifacts"]
+    tasks._store_task(tasks.QUEUE_COMPLETED, "wf-running", running_payload)
+
+    processed = tasks._process_predict_submissions()
+
+    assert processed == 1
+    payload = json.loads((Path(tasks.CONFIG.state_dir) / "submissions" / "sub-predict-partial.json").read_text(encoding="utf-8"))
+    assert payload["state"] == "partial_failed"
+    assert payload["summary"] == {"total": 2, "queued": 0, "running": 0, "success": 1, "failed": 1, "interrupted": 0}
+    assert payload["report_status"] == "completed"
+    assert Path(payload["report_json"]).exists()
+    assert Path(payload["report_md"]).exists()
+
+
+def test_predict_workflow_success_updates_submission_summary_immediately(tmp_path: Path, monkeypatch) -> None:
+    tasks = _import_tasks_with_fake_redis(tmp_path, monkeypatch)
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(tasks, "redis_client", fake_redis)
+    monkeypatch.setattr(tasks, "WORKFLOW_SNAPSHOT_DIR", tmp_path / "workflow_state")
+
+    out_dir = tmp_path / "out"
+    case_dir = out_dir / "cases" / "case_01"
+    case_dir.mkdir(parents=True, exist_ok=True)
+
+    submission = {
+        "id": "sub-predict-final",
+        "kind": "submission",
+        "state": "running",
+        "workflow_ids": ["wf-done", "wf-final"],
+        "cases": [
+            {"case_id": "case_00", "workdir": str(out_dir / "cases" / "case_00"), "workflow_id": "wf-done"},
+            {"case_id": "case_01", "workdir": str(case_dir), "workflow_id": "wf-final"},
+        ],
+        "summary": {"total": 2, "queued": 0, "running": 1, "success": 1, "failed": 0, "interrupted": 0},
+        "terminal_workflow_states": {"wf-done": "success"},
+        "config": {
+            "mode": "predict",
+            "out": str(out_dir),
+        },
+    }
+    _write_submission_snapshot(tasks, submission)
+
+    workflow_payload = {
+        "task_id": "wf-final",
+        "workdir": str(case_dir),
+        "status": "submitted_to_postprocess",
+        "status_log": [],
+        "results": {},
+        "artifacts": {},
+        "workflow_params": {
+            "mode": "predict",
+            "submission_id": "sub-predict-final",
+            "case_id": "case_01",
+        },
+    }
+    tasks._store_task(tasks.QUEUE_POST_WAITING, "wf-final", workflow_payload)
+
+    tasks._mark_task_success(
+        "wf-final",
+        from_queue=tasks.QUEUE_POST_WAITING,
+        data=workflow_payload,
+        final_message="workflow completed",
+    )
+
+    payload = json.loads((Path(tasks.CONFIG.state_dir) / "submissions" / "sub-predict-final.json").read_text(encoding="utf-8"))
+    assert payload["state"] == "success"
+    assert payload["summary"] == {"total": 2, "queued": 0, "running": 0, "success": 2, "failed": 0, "interrupted": 0}
+    assert payload["terminal_workflow_states"] == {"wf-done": "success", "wf-final": "success"}
+    assert payload["report_status"] == "pending"
+    assert "report_json" not in payload
+
+
 def test_interrupt_and_resume_submission_train_stage(tmp_path: Path, monkeypatch) -> None:
     tasks = _import_tasks_with_fake_redis(tmp_path, monkeypatch)
     fake_redis = _FakeRedis()

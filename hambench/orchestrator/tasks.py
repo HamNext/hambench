@@ -9,12 +9,12 @@ The overall lifecycle is:
 4. Submission-level helpers aggregate multiple workflow tasks for train/predict.
 """
 
-import heapq
 import json
 import logging
 import sys
 import time
 import traceback
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,9 @@ from celery import Celery
 
 from .. import DEFAULT_HAMKIT_TASKS
 from ..cluster.partition import (
+    CPU_PARTITION,
     InsufficientSlurmResourcesError,
+    PARTITION_STATUS_KEY,
     select_partition_for_resources,
     update_slurm_partition_status_cache,
 )
@@ -36,6 +38,7 @@ from ..md import (
     md_requested,
     normalize_md_keys,
 )
+from ..report.submission import ensure_submission_report
 from .config import OrchestratorConfig, load_orchestrator_config_from_env
 from .hot_infer import HotInferManager, _service_key, task_service_snapshot
 from .resources import (
@@ -73,8 +76,13 @@ LOCK_PREFIX_PREPARE = "prepare_processing_lock:"
 LOCK_PREFIX_INFER = "infer_processing_lock:"
 LOCK_PREFIX_POST = "postprocess_processing_lock:"
 MD_GROUP_LOCK_PREFIX = "md_group_lock:"
+HOT_INFER_PREWARM_PREFIX = "hot_infer_prewarm:"
+QUEUE_ORDER_SUFFIX = ":order"
+PREDICT_SUBMISSION_LOCK_PREFIX = "predict_submission_lock:"
 
 TERMINAL_JOB_STATES = {"success", "failed", "interrupted"}
+TERMINAL_PREDICT_SUBMISSION_STATES = {"success", "failed", "partial_failed"}
+NONTERMINAL_PREDICT_SUMMARY_KEYS = ("queued", "running")
 
 
 def _status_dir(workdir: Path) -> Path:
@@ -127,7 +135,12 @@ hot_infer_manager = HotInferManager(
     idle_ttl_sec=float(CONFIG.hot_infer.get("idle_ttl_sec", 1800.0)),
     max_startup_age_sec=float(CONFIG.hot_infer.get("max_startup_age_sec", CONFIG.hot_infer.get("startup_timeout", 300.0))),
     request_timeout=float(CONFIG.hot_infer.get("request_timeout", 60.0)),
+    status_timeout=float(CONFIG.hot_infer.get("status_timeout", 5.0)),
     max_workers=int(CONFIG.hot_infer.get("max_workers", 1)),
+    batch_wait_ms=int(CONFIG.hot_infer.get("batch_wait_ms", 100)),
+    max_batch_cases=int(CONFIG.hot_infer.get("max_batch_cases", 0)),
+    max_batch_atoms=int(CONFIG.hot_infer.get("max_batch_atoms", 4096)),
+    max_batch_edges=int(CONFIG.hot_infer.get("max_batch_edges", 131072)),
     default_python_exec=sys.executable,
 )
 ALL_TASK_QUEUES = (
@@ -147,10 +160,15 @@ WORKFLOW_SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
 def setup_periodic_tasks(sender: Celery, **kwargs: Any) -> None:  # pragma: no cover - exercised by runtime
     """Register the periodic maintenance and dispatch tasks for the worker."""
     periodic = CONFIG.periodic_tasks
+    poll_interval = float(periodic.get("poll_stage_interval", 2.0))
     sender.add_periodic_task(float(periodic.get("update_partition_interval", 10.0)), update_slurm_partition_status_task.s())
     sender.add_periodic_task(float(periodic.get("dispatch_md_interval", 2.0)), dispatch_md_tasks.s())
     sender.add_periodic_task(float(periodic.get("dispatch_prepare_interval", 2.0)), dispatch_prepare_tasks.s())
-    sender.add_periodic_task(float(periodic.get("poll_stage_interval", 2.0)), poll_stage_jobs_and_advance.s())
+    sender.add_periodic_task(float(periodic.get("poll_md_interval", poll_interval)), poll_md_tasks.s())
+    sender.add_periodic_task(float(periodic.get("poll_prepare_interval", poll_interval)), poll_prepare_tasks.s())
+    sender.add_periodic_task(float(periodic.get("poll_infer_interval", poll_interval)), poll_infer_tasks.s())
+    sender.add_periodic_task(float(periodic.get("poll_postprocess_interval", poll_interval)), poll_postprocess_tasks.s())
+    sender.add_periodic_task(float(periodic.get("process_submission_interval", 10.0)), process_submission_tasks.s())
     sender.add_periodic_task(float(periodic.get("dispatch_infer_interval", 2.0)), dispatch_infer_tasks.s())
     sender.add_periodic_task(float(periodic.get("dispatch_postprocess_interval", 2.0)), dispatch_postprocess_tasks.s())
     sender.add_periodic_task(float(periodic.get("cleanup_interval", 60.0)), cleanup_stale_locks_and_counters.s())
@@ -178,12 +196,44 @@ def update_slurm_partition_status_task() -> str:
 @celery_app.task(bind=True, autoretry_for=(redis.RedisError,), retry_kwargs={"max_retries": 1}, default_retry_delay=5)
 def start_workflow(self: Any, structure_file_path: str, workflow_params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Create one workflow snapshot and enqueue it at the first required stage."""
+    task_id = str(self.request.id or "").strip()
+    if not task_id:
+        raise RuntimeError("start_workflow missing celery task id")
+    payload = create_workflow_snapshot(
+        task_id=task_id,
+        structure_file_path=structure_file_path,
+        workflow_params=workflow_params,
+    )
+    initial_message = str(payload.get("initial_message") or "workflow queued")
+    workdir = str(payload.get("workdir") or "")
+    self.update_state(
+        state="PROGRESS",
+        meta={
+            "stage_code": "QUEUED",
+            "stage_name": "0/4: queued",
+            "details": initial_message,
+            "workdir": workdir,
+        },
+    )
+    return {
+        "task_id": str(payload["task_id"]),
+        "status": "queued",
+        "workdir": workdir,
+    }
+
+
+def create_workflow_snapshot(
+    *,
+    task_id: str,
+    structure_file_path: str,
+    workflow_params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Materialize one workflow directly into redis/snapshot state."""
     structure_path = Path(str(structure_file_path)).expanduser().resolve()
     if not structure_path.exists():
         raise FileNotFoundError(f"structure file not found: {structure_path}")
 
     params = normalize_md_keys(_merge_workflow_params(workflow_params or {}))
-    task_id = self.request.id
     workdir = _resolve_workdir(task_id=task_id, structure_path=structure_path, workflow_params=params)
     _prepare_workflow_workdir(workdir=workdir, structure_path=structure_path, workflow_params=params)
 
@@ -214,16 +264,14 @@ def start_workflow(self: Any, structure_file_path: str, workflow_params: dict[st
         "errors": [],
     }
     _store_task(initial_queue, task_id, task_data)
-    self.update_state(
-        state="PROGRESS",
-        meta={
-            "stage_code": "QUEUED",
-            "stage_name": "0/4: queued",
-            "details": initial_message,
-            "workdir": str(workdir),
-        },
-    )
-    return {"task_id": task_id, "status": "queued", "workdir": str(workdir)}
+    return {
+        "task_id": task_id,
+        "status": "queued",
+        "workdir": str(workdir),
+        "queue": initial_queue,
+        "initial_status": initial_status,
+        "initial_message": initial_message,
+    }
 
 
 def _prepare_workflow_workdir(*, workdir: Path, structure_path: Path, workflow_params: dict[str, Any]) -> None:
@@ -312,8 +360,36 @@ def poll_stage_jobs_and_advance() -> str:
     prepared = _process_prepare_waiting_tasks()
     inferred = _process_infer_waiting_tasks()
     posted = _process_postprocess_waiting_tasks()
+    predicted = _process_predict_submissions()
     trained = _process_train_submissions()
-    return f"md={md_done} prepare={prepared} infer={inferred} postprocess={posted} train={trained}"
+    return f"md={md_done} prepare={prepared} infer={inferred} postprocess={posted} predict={predicted} train={trained}"
+
+
+@celery_app.task
+def poll_md_tasks() -> str:
+    return f"md={_process_md_waiting_tasks()}"
+
+
+@celery_app.task
+def poll_prepare_tasks() -> str:
+    return f"prepare={_process_prepare_waiting_tasks()}"
+
+
+@celery_app.task
+def poll_infer_tasks() -> str:
+    return f"infer={_process_infer_waiting_tasks()}"
+
+
+@celery_app.task
+def poll_postprocess_tasks() -> str:
+    return f"postprocess={_process_postprocess_waiting_tasks()}"
+
+
+@celery_app.task
+def process_submission_tasks() -> str:
+    predicted = _process_predict_submissions()
+    trained = _process_train_submissions()
+    return f"predict={predicted} train={trained}"
 
 
 @celery_app.task
@@ -355,7 +431,10 @@ def cleanup_stale_locks_and_counters() -> str:
 @celery_app.task
 def recover_stuck_tasks() -> str:
     """Rebuild queue state from snapshots and release stale processing locks."""
-    restored = _recover_task_snapshots()
+    # Snapshot recovery is performed at worker startup. During normal operation
+    # this periodic task only releases stale locks so it does not rescan every
+    # workflow_state/*.json file on large submissions.
+    restored = 0
     threshold = float(CONFIG.workflow.get("stuck_task_threshold", 3600))
     recovered = 0
     queues = [
@@ -427,20 +506,6 @@ def task_status(task_id: str) -> dict[str, Any] | None:
         if raw:
             data = json.loads(raw)
             return {"queue": queue_name, "details": data}
-    if _recover_task_snapshots() > 0:
-        for queue_name in (
-            QUEUE_PENDING,
-            QUEUE_MD_WAITING,
-            QUEUE_PREPARE_WAITING,
-            QUEUE_INFER_WAITING,
-            QUEUE_POST_WAITING,
-            QUEUE_INTERRUPTED,
-            QUEUE_COMPLETED,
-        ):
-            raw = redis_client.hget(queue_name, task_id)
-            if raw:
-                data = json.loads(raw)
-                return {"queue": queue_name, "details": data}
     return None
 
 
@@ -546,7 +611,13 @@ def _release_hot_infer_if_unused(
     status: str,
     reason: str,
 ) -> dict[str, Any] | None:
+    # Completion paths are high-frequency on large submissions; avoid an O(N)
+    # queue scan for every finished case. Interrupt paths are rare and still
+    # need precise reference counting so a lone warm service can be cancelled.
     del queue_name
+    if str(status).strip().lower() != "interrupted":
+        return None
+
     service_key = _attached_hot_infer_service_key(data)
     if not service_key:
         return None
@@ -564,6 +635,8 @@ def _release_hot_infer_if_unused(
 def _clear_stage_submission_fields(data: dict[str, Any], *, stage: str) -> None:
     data.pop(f"{stage}_job_id", None)
     data.get("results", {}).pop(stage, None)
+    if isinstance(data.get("stage_jobs"), dict):
+        data["stage_jobs"].pop(stage, None)
     if stage == "infer":
         data.pop("infer_job_backend", None)
 
@@ -724,7 +797,13 @@ def _mark_task_interrupted(
         }
     )
     _write_interrupted_file(Path(data["workdir"]), stage_name=stage_name, details=reason)
-    _move_task(task_id, from_queue, QUEUE_INTERRUPTED, data)
+    moved = _move_task(task_id, from_queue, QUEUE_INTERRUPTED, data)
+    if moved:
+        _update_predict_submission_after_workflow_terminal(
+            task_id=task_id,
+            data=data,
+            terminal_state="interrupted",
+        )
 
 
 def interrupt_workflow(task_id: str, *, reason: str = "interrupted by hambench stop") -> dict[str, Any]:
@@ -899,22 +978,24 @@ def _dispatch_stage(
     move_after_submit: bool,
 ) -> str:
     """Generic dispatcher used by md/prepare/infer/postprocess periodic tasks."""
-    queue_items = _load_queue_payloads(source_queue)
-    if not queue_items:
-        return f"{stage}: idle"
+    cpu_capacity = _cpu_dispatch_capacity_for_stage(stage)
+    if cpu_capacity is not None and cpu_capacity <= 0:
+        return f"{stage}: no_cpu_resources"
 
-    candidates: list[tuple[str, dict[str, Any], float]] = []
-    for task_id, data in queue_items.items():
-        if str(data.get("status", "")).strip().lower() == "interrupted":
-            continue
-        if data.get(f"{stage}_job_id"):
-            continue
-        candidates.append((task_id, data, float(data.get("created_at", 0.0))))
-    selected = heapq.nsmallest(len(candidates), candidates, key=lambda item: item[2])
+    if stage == "postprocess" and _queue_has_unsubmitted_stage_tasks(QUEUE_PREPARE_WAITING, "prepare"):
+        return "postprocess: blocked_by_prepare_queue"
+
+    selected = _load_ordered_stage_candidates(source_queue, stage=stage, limit=None)
+    if not selected:
+        return f"{stage}: idle"
 
     processed = 0
     resource_blocked = 0
-    for task_id, data, _created in selected:
+    for idx, (task_id, data, _created) in enumerate(selected):
+        reserve_cpus = _dispatch_cpu_units_for_task(stage=stage, data=data)
+        if cpu_capacity is not None and reserve_cpus > cpu_capacity:
+            resource_blocked += len(selected) - idx
+            break
         lock_key = f"{lock_prefix}{task_id}"
         if not redis_client.set(lock_key, "1", nx=True, ex=600):
             continue
@@ -925,8 +1006,11 @@ def _dispatch_stage(
                 submitted = bool(submit_fn(task_id, data, source_queue, target_queue, running_set_key, move_after_submit))
                 if submitted:
                     processed += 1
+                    if cpu_capacity is not None:
+                        cpu_capacity = max(0, cpu_capacity - reserve_cpus)
             except InsufficientSlurmResourcesError:
-                resource_blocked += 1
+                resource_blocked += len(selected) - idx
+                break
             except Exception as exc:
                 logger.error("dispatch %s failed for task=%s: %s", stage, task_id, exc)
                 _mark_task_failed(
@@ -943,6 +1027,88 @@ def _dispatch_stage(
     if resource_blocked > 0:
         return f"{stage}: submitted={processed} resource_blocked={resource_blocked}"
     return f"{stage}: submitted={processed}"
+
+
+def _cpu_dispatch_capacity_for_stage(stage: str) -> int | None:
+    """Return current CPU-stage submission budget, or None for non-CPU dispatch."""
+    if stage not in {"md", "prepare", "postprocess"}:
+        return None
+    records = _load_cached_partition_records()
+    if not records:
+        try:
+            update_slurm_partition_status_cache(redis_client)
+            records = _load_cached_partition_records()
+        except Exception as exc:
+            logger.warning("failed to refresh slurm resources before %s dispatch: %s", stage, exc)
+            return 0
+    capacity = sum(
+        max(0, int(payload.get("idle_cpus", 0) or 0))
+        for payload in records.values()
+        if str(payload.get("partition_type", CPU_PARTITION)).strip().lower() == CPU_PARTITION
+    )
+    if capacity <= 0 and _partition_cache_stale(records, max_age_s=5.0):
+        try:
+            update_slurm_partition_status_cache(redis_client)
+            records = _load_cached_partition_records()
+            capacity = sum(
+                max(0, int(payload.get("idle_cpus", 0) or 0))
+                for payload in records.values()
+                if str(payload.get("partition_type", CPU_PARTITION)).strip().lower() == CPU_PARTITION
+            )
+        except Exception as exc:
+            logger.warning("failed to refresh stale slurm resources before %s dispatch: %s", stage, exc)
+            return 0
+    return capacity
+
+
+def _load_cached_partition_records() -> dict[str, dict[str, Any]]:
+    records: dict[str, dict[str, Any]] = {}
+    for name, raw in redis_client.hgetall(PARTITION_STATUS_KEY).items():
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        payload.setdefault("partition", str(name))
+        payload.setdefault("partition_type", CPU_PARTITION)
+        records[str(name)] = payload
+    return records
+
+
+def _partition_cache_stale(records: dict[str, dict[str, Any]], *, max_age_s: float) -> bool:
+    if not records:
+        return True
+    now = time.time()
+    for payload in records.values():
+        try:
+            updated_at = float(payload.get("updated_at", 0.0) or 0.0)
+        except Exception:
+            return True
+        if updated_at <= 0 or now - updated_at > max_age_s:
+            return True
+    return False
+
+
+def _queue_has_unsubmitted_stage_tasks(queue_name: str, stage: str) -> bool:
+    return bool(_load_ordered_stage_candidates(queue_name, stage=stage, limit=1))
+
+
+def _dispatch_cpu_units_for_task(*, stage: str, data: dict[str, Any]) -> int:
+    if stage not in {"md", "prepare", "postprocess"}:
+        return 0
+    workflow_params = dict(data.get("workflow_params") or {})
+    if stage == "prepare":
+        try:
+            ncpus_hint = _prepare_ncpus(_build_prepare_payload(data))
+        except Exception:
+            ncpus_hint = _prepare_ncpus(workflow_params)
+    elif stage == "md":
+        ncpus_hint = _md_ncpus(workflow_params)
+    else:
+        ncpus_hint = _postprocess_ncpus(workflow_params)
+    slurm_options = _stage_slurm_options(workflow_params, stage=stage, ncpus_hint=ncpus_hint)
+    return max(1, int(slurm_options.get("ntasks", 1)) * int(slurm_options.get("cpus_per_task", 1)))
 
 
 def _submit_md_job(
@@ -1031,14 +1197,31 @@ def _submit_prepare_job(
         }
     )
     if _should_use_hot_infer(data["workflow_params"]):
-        prewarm_hot_infer_service_task.delay(task_id=task_id, workflow_params=data["workflow_params"])
-        data.setdefault("status_log", []).append(
-            {
-                "timestamp": time.time(),
-                "status": "infer_service_prewarm_scheduled",
-                "message": "gpu hot infer prewarm scheduled in background",
-            }
-        )
+        prewarm_scheduled = False
+        service_key = _planned_hot_infer_service_key(data["workflow_params"])
+        if service_key:
+            prewarm_scheduled = bool(
+                redis_client.set(f"{HOT_INFER_PREWARM_PREFIX}{service_key}", "1", nx=True, ex=600)
+            )
+        else:
+            prewarm_scheduled = True
+        if prewarm_scheduled:
+            prewarm_hot_infer_service_task.delay(task_id=task_id, workflow_params=data["workflow_params"])
+            data.setdefault("status_log", []).append(
+                {
+                    "timestamp": time.time(),
+                    "status": "infer_service_prewarm_scheduled",
+                    "message": "gpu hot infer prewarm scheduled in background",
+                }
+            )
+        else:
+            data.setdefault("status_log", []).append(
+                {
+                    "timestamp": time.time(),
+                    "status": "infer_service_prewarm_skipped",
+                    "message": "gpu hot infer prewarm already scheduled for this model/device",
+                }
+            )
     _register_running_job(running_set_key, record["job_id"])
     if move_after_submit:
         if not _move_task(task_id, source_queue, target_queue, data):
@@ -1059,7 +1242,11 @@ def _submit_infer_job(
 ) -> bool:
     """Submit one infer stage job or attach the task to a hot infer service."""
     payload = _build_infer_payload(data)
-    slurm_options = _resolve_stage_execution(data["workflow_params"], stage="infer", ncpus_hint=_infer_ncpus(data["workflow_params"]))
+    base_slurm_options = _stage_slurm_options(
+        data["workflow_params"],
+        stage="infer",
+        ncpus_hint=_infer_ncpus(data["workflow_params"]),
+    )
     if _should_use_hot_infer(data["workflow_params"]):
         try:
             service = _ensure_hot_infer_service(
@@ -1067,6 +1254,13 @@ def _submit_infer_job(
                 existing=data.get("hot_infer_service"),
                 wait_ready=False,
             )
+            hot_infer_slurm = dict(base_slurm_options)
+            if service.get("partition") not in (None, ""):
+                hot_infer_slurm["partition"] = service["partition"]
+            if service.get("cpus_per_task") not in (None, ""):
+                hot_infer_slurm["cpus_per_task"] = int(service["cpus_per_task"])
+            if service.get("gpus") not in (None, ""):
+                hot_infer_slurm["gpus"] = int(service["gpus"])
             data["hot_infer_service"] = _task_hot_infer_service_snapshot(service)
             if not _hot_infer_service_ready(service):
                 _update_hot_infer_stage_snapshot(
@@ -1074,7 +1268,7 @@ def _submit_infer_job(
                     service=service,
                     job_id=str(data.get("infer_job_id") or ""),
                     state=str(service.get("status", "submitted")),
-                    slurm_options=slurm_options,
+                    slurm_options=hot_infer_slurm,
                 )
                 previous_status = str(data.get("status", "")).strip().lower()
                 data["status"] = "waiting_for_infer_service"
@@ -1110,7 +1304,7 @@ def _submit_infer_job(
                 service=submission["service"],
                 job_id=submission["job_id"],
                 state=submission["state"],
-                slurm_options=slurm_options,
+                slurm_options=hot_infer_slurm,
             )
             _register_running_job(running_set_key, submission["job_id"])
             _store_task(source_queue, task_id, data)
@@ -1133,6 +1327,7 @@ def _submit_infer_job(
                     "message": f"fall back to cold infer job: {exc}",
                 }
             )
+    slurm_options = _resolve_stage_execution(data["workflow_params"], stage="infer", ncpus_hint=_infer_ncpus(data["workflow_params"]))
     record = stage_job_manager.submit_job(
         job_type="infer",
         payload=payload,
@@ -1192,11 +1387,16 @@ def _submit_postprocess_job(
 def _process_prepare_waiting_tasks() -> int:
     """Poll submitted prepare jobs and advance successful workflows to infer."""
     processed = 0
-    for task_id, data in _load_queue_payloads(QUEUE_PREPARE_WAITING).items():
+    queue_items = _load_queue_payloads(QUEUE_PREPARE_WAITING)
+    stage_states = _stage_job_state_map(data.get("prepare_job_id") for data in queue_items.values())
+    for task_id, data in queue_items.items():
         job_id = data.get("prepare_job_id")
         if not job_id:
             continue
-        state = _stage_job_state(job_id)
+        state = stage_states.get(str(job_id), "unknown")
+        result: dict[str, Any] | None = None
+        if state in TERMINAL_JOB_STATES:
+            state, result = _reconcile_stage_job_terminal_state(str(job_id), state)
         if state not in TERMINAL_JOB_STATES:
             continue
         _unregister_running_job(RUNNING_PREPARE_JOBS, job_id)
@@ -1226,7 +1426,7 @@ def _process_prepare_waiting_tasks() -> int:
             _mark_task_failed(task_id, queue_name=QUEUE_PREPARE_WAITING, data=data, stage_name="1/4: prepare", error=_stage_job_error(job_id))
             processed += 1
             continue
-        result = stage_job_manager.get_result(job_id) or {}
+        result = result or stage_job_manager.get_result(job_id) or {}
         _refresh_stage_job_snapshot(data, stage="prepare", job_id=job_id)
         payload = dict(result.get("result") or {})
         data["results"]["prepare"] = payload
@@ -1262,13 +1462,18 @@ def _process_prepare_waiting_tasks() -> int:
 def _process_md_waiting_tasks() -> int:
     """Poll submitted MD jobs and advance successful workflows to prepare."""
     processed = 0
-    for task_id, data in _load_queue_payloads(QUEUE_MD_WAITING).items():
+    queue_items = _load_queue_payloads(QUEUE_MD_WAITING)
+    stage_states = _stage_job_state_map(data.get("md_job_id") for data in queue_items.values())
+    for task_id, data in queue_items.items():
         job_id = data.get("md_job_id")
         if not job_id:
             if _consume_shared_md_result(task_id, data=data, source_queue=QUEUE_MD_WAITING):
                 processed += 1
             continue
-        state = _stage_job_state(job_id)
+        state = stage_states.get(str(job_id), "unknown")
+        result: dict[str, Any] | None = None
+        if state in TERMINAL_JOB_STATES:
+            state, result = _reconcile_stage_job_terminal_state(str(job_id), state)
         if state not in TERMINAL_JOB_STATES:
             continue
         _unregister_running_job(RUNNING_MD_JOBS, job_id)
@@ -1299,7 +1504,7 @@ def _process_md_waiting_tasks() -> int:
             _mark_task_failed(task_id, queue_name=QUEUE_MD_WAITING, data=data, stage_name="1/4: md", error=_stage_job_error(job_id))
             processed += 1
             continue
-        result = stage_job_manager.get_result(job_id) or {}
+        result = result or stage_job_manager.get_result(job_id) or {}
         _refresh_stage_job_snapshot(data, stage="md", job_id=job_id)
         payload = dict(result.get("result") or {})
         data["results"]["md"] = payload
@@ -1334,6 +1539,17 @@ def _process_infer_waiting_tasks() -> int:
             continue
         infer_status = _get_infer_job_status(data)
         state = str(infer_status.get("state", "unknown")).strip().lower()
+        if state == "retry":
+            _unregister_running_job(RUNNING_INFER_JOBS, job_id)
+            _refresh_infer_stage_snapshot(data, infer_status)
+            _requeue_infer_task_after_retry(
+                task_id,
+                data=data,
+                infer_status=infer_status,
+                reason=_infer_job_error(data, infer_status),
+            )
+            processed += 1
+            continue
         if state not in TERMINAL_JOB_STATES:
             continue
         _unregister_running_job(RUNNING_INFER_JOBS, job_id)
@@ -1381,6 +1597,16 @@ def _process_infer_waiting_tasks() -> int:
             processed += 1
             continue
         if state == "failed":
+            if _infer_status_is_retryable_oom(infer_status):
+                _refresh_infer_stage_snapshot(data, infer_status)
+                _requeue_infer_task_after_retry(
+                    task_id,
+                    data=data,
+                    infer_status=infer_status,
+                    reason=_infer_job_error(data, infer_status),
+                )
+                processed += 1
+                continue
             _refresh_infer_stage_snapshot(data, infer_status)
             _mark_task_failed(
                 task_id,
@@ -1439,11 +1665,16 @@ def _process_infer_waiting_tasks() -> int:
 def _process_postprocess_waiting_tasks() -> int:
     """Poll postprocess jobs and finalize completed workflow cases."""
     processed = 0
-    for task_id, data in _load_queue_payloads(QUEUE_POST_WAITING).items():
+    queue_items = _load_queue_payloads(QUEUE_POST_WAITING)
+    stage_states = _stage_job_state_map(data.get("postprocess_job_id") for data in queue_items.values())
+    for task_id, data in queue_items.items():
         job_id = data.get("postprocess_job_id")
         if not job_id:
             continue
-        state = _stage_job_state(job_id)
+        state = stage_states.get(str(job_id), "unknown")
+        result: dict[str, Any] | None = None
+        if state in TERMINAL_JOB_STATES:
+            state, result = _reconcile_stage_job_terminal_state(str(job_id), state)
         if state not in TERMINAL_JOB_STATES:
             continue
         _unregister_running_job(RUNNING_POSTPROCESS_JOBS, job_id)
@@ -1479,11 +1710,12 @@ def _process_postprocess_waiting_tasks() -> int:
             )
             processed += 1
             continue
-        result = stage_job_manager.get_result(job_id) or {}
+        result = result or stage_job_manager.get_result(job_id) or {}
         _refresh_stage_job_snapshot(data, stage="postprocess", job_id=job_id)
         payload = dict(result.get("result") or {})
         data["results"]["postprocess"] = payload
         data["artifacts"].update(dict(payload.get("artifacts") or {}))
+        _prune_final_report_artifacts(data)
         data["status"] = "postprocess_completed"
         data["updated_at"] = time.time()
         data.setdefault("status_log", []).append(
@@ -1509,7 +1741,7 @@ def _mark_task_success(task_id: str, *, from_queue: str, data: dict[str, Any], f
         }
     )
     _write_success_file(Path(data["workdir"]), data)
-    _move_task(task_id, from_queue, QUEUE_COMPLETED, data)
+    moved = _move_task(task_id, from_queue, QUEUE_COMPLETED, data)
     _release_hot_infer_if_unused(
         from_queue,
         task_id,
@@ -1517,7 +1749,13 @@ def _mark_task_success(task_id: str, *, from_queue: str, data: dict[str, Any], f
         status="reclaimed",
         reason="workflow completed and no other tasks need the hot infer model",
     )
-    _handle_train_submission_after_workflow_success(task_id=task_id, data=data)
+    if moved:
+        _update_predict_submission_after_workflow_terminal(
+            task_id=task_id,
+            data=data,
+            terminal_state="success",
+        )
+        _handle_train_submission_after_workflow_success(task_id=task_id, data=data)
 
 
 def _mark_task_failed(task_id: str, *, queue_name: str, data: dict[str, Any], stage_name: str, error: str) -> None:
@@ -1533,7 +1771,7 @@ def _mark_task_failed(task_id: str, *, queue_name: str, data: dict[str, Any], st
         }
     )
     _write_failure_file(Path(data["workdir"]), stage_name=stage_name, details=error)
-    _move_task(task_id, queue_name, QUEUE_COMPLETED, data)
+    moved = _move_task(task_id, queue_name, QUEUE_COMPLETED, data)
     _release_hot_infer_if_unused(
         queue_name,
         task_id,
@@ -1541,7 +1779,13 @@ def _mark_task_failed(task_id: str, *, queue_name: str, data: dict[str, Any], st
         status="reclaimed",
         reason="workflow failed and no other tasks need the hot infer model",
     )
-    _fail_train_submission_from_workflow(task_id=task_id, data=data, stage_name=stage_name, error=error)
+    if moved:
+        _update_predict_submission_after_workflow_terminal(
+            task_id=task_id,
+            data=data,
+            terminal_state="failed",
+        )
+        _fail_train_submission_from_workflow(task_id=task_id, data=data, stage_name=stage_name, error=error)
 
 
 def _merge_workflow_params(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1681,7 +1925,8 @@ def _build_prepare_payload(data: dict[str, Any]) -> dict[str, Any]:
     payload["output_dir"] = str(_case_stage_dir(data["workdir"], "prepare"))
     payload.setdefault("case_id", workflow_params.get("case_id") or Path(str(data["structure_file_path"])).stem)
     payload["clean_output"] = True
-    if payload.get("openmx_ncpus") is None and workflow_params.get("ncpus") is not None:
+    input_source = str(workflow_params.get("input_source") or "structure").strip().lower()
+    if input_source != "openmx_dft" and payload.get("openmx_ncpus") is None and workflow_params.get("ncpus") is not None:
         payload["openmx_ncpus"] = workflow_params.get("ncpus")
     return payload
 
@@ -1733,23 +1978,70 @@ def _build_postprocess_payload(data: dict[str, Any]) -> dict[str, Any]:
     hamkit_tasks = _as_task_list(
         workflow_params.get("hamkit_tasks", CONFIG.default_parameters.get("hamkit_tasks", list(DEFAULT_HAMKIT_TASKS)))
     )
+    structure_path = _effective_structure_path(data)
+    if _hamkit_tasks_need_orbital_structure(hamkit_tasks) and prepare_artifacts.get("openmx_dat"):
+        structure_path = str(prepare_artifacts["openmx_dat"])
     payload = {
         "prediction_hamiltonian_path": prediction_h,
         "graph_data_path": graph_data,
-        "structure_path": _effective_structure_path(data),
+        "structure_path": structure_path,
         "output_dir": str(_case_stage_dir(data["workdir"], "postprocess", "nn")),
         "tasks": hamkit_tasks,
         "ham_type": workflow_params.get("ham_type", CONFIG.default_parameters.get("ham_type", "openmx")),
         "model_id": Path(str(workflow_params.get("model") or "hamnet")).name,
-        "openmx_scf_max_iter": workflow_params.get(
-            "openmx_scf_max_iter",
-            CONFIG.default_parameters.get("openmx_scf_max_iter", 0),
-        ),
+        "compare_with_dft": _workflow_has_dft_reference(workflow_params),
         "clean_output": True,
     }
     if raw_graph_data:
         payload["raw_graph_data_path"] = raw_graph_data
+    if isinstance(workflow_params.get("hamkit_task_options"), dict):
+        payload["hamkit_task_options"] = dict(workflow_params["hamkit_task_options"])
+    if _hamkit_tasks_need_orbital_structure(hamkit_tasks):
+        options = dict(payload.get("hamkit_task_options") or {})
+        if options.get("orbital_paths") in (None, "") and options.get("orb") in (None, ""):
+            pao_dir = prepare_artifacts.get("openmx_pao_dir")
+            if pao_dir in (None, "") and prepare_artifacts.get("openmx_dat"):
+                pao_dir = _infer_openmx_pao_dir_from_dat(prepare_artifacts["openmx_dat"])
+            if pao_dir not in (None, ""):
+                options["orbital_paths"] = [str(pao_dir)]
+        if options:
+            payload["hamkit_task_options"] = options
     return payload
+
+
+def _hamkit_tasks_need_orbital_structure(tasks: list[str]) -> bool:
+    orbital_tasks = {"pdos", "fat_band", "fatband", "bandunfolding", "bandunfolding_spin_texture", "polarization"}
+    for raw in tasks:
+        task = str(raw).strip().lower().replace("-", "_")
+        if task == "dos":
+            task = "pdos"
+        if task in orbital_tasks:
+            return True
+    return False
+
+
+def _infer_openmx_pao_dir_from_dat(openmx_dat: Any) -> str | None:
+    path = Path(str(openmx_dat)).expanduser()
+    if not path.exists():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        clean = line.split("#", 1)[0].strip()
+        if not clean:
+            continue
+        parts = clean.split()
+        if len(parts) < 2 or parts[0].strip().lower() != "data.path":
+            continue
+        data_path = Path(parts[1]).expanduser()
+        if not data_path.is_absolute():
+            data_path = (path.parent / data_path).resolve()
+        pao_dir = data_path if data_path.name.upper() == "PAO" else data_path / "PAO"
+        if pao_dir.is_dir():
+            return str(pao_dir.resolve())
+    return None
 
 
 def _build_train_payload(submission: dict[str, Any]) -> dict[str, Any]:
@@ -1780,6 +2072,19 @@ def _build_train_payload(submission: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _workflow_has_dft_reference(workflow_params: dict[str, Any]) -> bool:
+    input_source = str(workflow_params.get("input_source") or "structure").strip().lower()
+    if input_source == "openmx_dft":
+        return True
+    return int(
+        workflow_params.get(
+            "openmx_scf_max_iter",
+            CONFIG.default_parameters.get("openmx_scf_max_iter", 0),
+        )
+        or 0
+    ) > 0
+
+
 def _should_use_hot_infer(workflow_params: dict[str, Any]) -> bool:
     if str(workflow_params.get("mode", "predict")).strip().lower() != "predict":
         return False
@@ -1790,13 +2095,13 @@ def _should_use_hot_infer(workflow_params: dict[str, Any]) -> bool:
 
 
 def _queued_hot_infer_service_keys() -> set[str]:
-    keep_warm: set[str] = set()
+    keys: set[str] = set()
     for queue_name in (QUEUE_PENDING, QUEUE_MD_WAITING, QUEUE_PREPARE_WAITING, QUEUE_INFER_WAITING):
         for data in _load_queue_payloads(queue_name).values():
-            service_key = _queued_hot_infer_service_key(queue_name, data)
-            if service_key is not None:
-                keep_warm.add(service_key)
-    return keep_warm
+            key = _queued_hot_infer_service_key(queue_name, data)
+            if key:
+                keys.add(key)
+    return keys
 
 
 def _queued_hot_infer_service_key(queue_name: str, data: dict[str, Any]) -> str | None:
@@ -1855,15 +2160,48 @@ def _workflow_mode(data: dict[str, Any]) -> str:
     return str(workflow_params.get("mode", "predict")).strip().lower() or "predict"
 
 
+def _prune_final_report_artifacts(data: dict[str, Any]) -> None:
+    if _workflow_mode(data) != "predict":
+        return
+    artifacts = data.get("artifacts")
+    if not isinstance(artifacts, dict):
+        return
+    transient_keys = {
+        "openmx_scf_dir",
+        "openmx_dat",
+        "openmx_overlap",
+        "openmx_scf",
+        "openmx_reference",
+        "graph_data_npz",
+        "graph_data",
+        "prediction_hamiltonian",
+        "hamiltonian_output_npz",
+        "task_band",
+        "task_berry",
+        "task_optical_conductivity",
+        "hamkit_band",
+        "hamkit_berry",
+        "hamkit_optical_conductivity",
+        "hamkit_dft_report",
+        "hamkit_dft_band",
+        "hamkit_dft_berry",
+    }
+    for key in transient_keys:
+        artifacts.pop(key, None)
+
+
 def _ensure_hot_infer_service(
     workflow_params: dict[str, Any],
     *,
     existing: dict[str, Any] | None = None,
     wait_ready: bool = True,
 ) -> dict[str, Any]:
-    infer_slurm = _resolve_stage_execution(workflow_params, stage="infer", ncpus_hint=_infer_ncpus(workflow_params))
     existing_data = existing if isinstance(existing, dict) else {}
-    slurm_options = infer_slurm
+    slurm_options = _stage_slurm_options(
+        workflow_params,
+        stage="infer",
+        ncpus_hint=_infer_ncpus(workflow_params),
+    )
     return hot_infer_manager.ensure_service(
         model_path=Path(str(existing_data.get("model_path") or workflow_params.get("model"))).expanduser().resolve(),
         device=str(existing_data.get("device") or infer_device(workflow_params)),
@@ -1924,9 +2262,12 @@ def _get_infer_job_status(data: dict[str, Any]) -> dict[str, Any]:
             return hot_infer_manager.query_predict(service, job_id)
         except Exception as exc:
             return {"state": "failed", "error": str(exc), "service": service}
-    result = stage_job_manager.get_result(job_id)
+    state = _stage_job_state(job_id)
+    result: dict[str, Any] | None = None
+    if state in TERMINAL_JOB_STATES:
+        state, result = _reconcile_stage_job_terminal_state(job_id, state)
     return {
-        "state": _stage_job_state(job_id),
+        "state": state,
         "result": result,
     }
 
@@ -1967,6 +2308,58 @@ def _infer_job_error(data: dict[str, Any], infer_status: dict[str, Any]) -> str:
     return "hot infer job failed"
 
 
+def _infer_status_is_retryable_oom(infer_status: dict[str, Any]) -> bool:
+    result = infer_status.get("result") or {}
+    if isinstance(result, dict):
+        if str(result.get("status", "")).strip().lower() == "retry":
+            return True
+        if bool(result.get("retryable")) and _looks_like_cuda_oom(result.get("error") or result.get("reason")):
+            return True
+        nested = result.get("result")
+        if isinstance(nested, dict) and bool(nested.get("retryable")) and _looks_like_cuda_oom(
+            nested.get("error") or nested.get("reason")
+        ):
+            return True
+    return _looks_like_cuda_oom(infer_status.get("error"))
+
+
+def _looks_like_cuda_oom(value: Any) -> bool:
+    text = str(value or "").strip().lower()
+    return bool(text) and ("out of memory" in text or "cuda oom" in text)
+
+
+def _requeue_infer_task_after_retry(
+    task_id: str,
+    *,
+    data: dict[str, Any],
+    infer_status: dict[str, Any],
+    reason: str,
+) -> None:
+    retry_meta = dict(data.get("infer_retry") or {})
+    retry_meta["count"] = int(retry_meta.get("count", 0) or 0) + 1
+    retry_meta["last_reason"] = str(reason)
+    retry_meta["last_retry_at"] = time.time()
+    result = infer_status.get("result")
+    if isinstance(result, dict):
+        retry_meta["last_result"] = {
+            key: result.get(key)
+            for key in ("status", "retryable", "reason", "error", "num_atoms", "num_edges", "retry_count")
+            if key in result
+        }
+    data["infer_retry"] = retry_meta
+    data["status"] = "queued_for_infer"
+    data["updated_at"] = time.time()
+    _clear_stage_submission_fields(data, stage="infer")
+    data.setdefault("status_log", []).append(
+        {
+            "timestamp": time.time(),
+            "status": "queued_for_infer",
+            "message": f"infer requeued after retryable GPU OOM: {reason}",
+        }
+    )
+    _store_task(QUEUE_INFER_WAITING, task_id, data)
+
+
 def _infer_public_state(data: dict[str, Any]) -> str:
     job_id = data.get("infer_job_id")
     if not job_id:
@@ -1976,6 +2369,8 @@ def _infer_public_state(data: dict[str, Any]) -> str:
         return _stage_job_state(str(job_id))
     status = _get_infer_job_status(data)
     state = str(status.get("state", "unknown")).strip().lower()
+    if state == "retry":
+        return "queued"
     if state in {"queued", "running", "submitted", "success", "failed"}:
         return state
     return "running"
@@ -2049,6 +2444,8 @@ def _stage_slurm_options(workflow_params: dict[str, Any], *, stage: str, ncpus_h
 
 
 def _prepare_ncpus(payload: dict[str, Any]) -> int:
+    if str(payload.get("input_source") or "structure").strip().lower() == "openmx_dft":
+        return 1
     return int(payload.get("openmx_ncpus", payload.get("ncpus", 4)) or 4)
 
 
@@ -2226,6 +2623,9 @@ def _process_train_submissions() -> int:
         submission_id = str(submission.get("id") or "").strip()
         if not submission_id:
             continue
+        expansion = submission.get("expansion")
+        if isinstance(expansion, dict) and str(expansion.get("status", "")).strip().lower() in {"queued", "running"}:
+            continue
         train = submission.setdefault("train", {})
         train_status = str(train.get("status", "waiting_for_prepare")).strip().lower()
         if train_status in {"completed", "failed"}:
@@ -2273,6 +2673,9 @@ def _process_train_submissions() -> int:
             continue
 
         state = _stage_job_state(job_id)
+        result: dict[str, Any] | None = None
+        if state in TERMINAL_JOB_STATES:
+            state, result = _reconcile_stage_job_terminal_state(job_id, state)
         refreshed_job = stage_job_manager.get_job(job_id)
         train["stage_job"] = _compact_stage_job(refreshed_job)
         train["updated_at"] = time.time()
@@ -2293,7 +2696,7 @@ def _process_train_submissions() -> int:
             processed += 1
             continue
 
-        result = stage_job_manager.get_result(job_id) or {}
+        result = result or stage_job_manager.get_result(job_id) or {}
         payload = dict(result.get("result") or {})
         train["status"] = "completed"
         train["result"] = payload
@@ -2304,6 +2707,321 @@ def _process_train_submissions() -> int:
             submission["last_model_path"] = payload["last_model_path"]
         _persist_submission_payload(submission)
         processed += 1
+    return processed
+
+
+def _predict_workflow_public_state(status: dict[str, Any]) -> str:
+    details = dict(status.get("details") or {})
+    queue = str(status.get("queue", ""))
+    queue_status = str(details.get("status", "")).strip().lower()
+
+    if queue_status == "interrupted" or queue == QUEUE_INTERRUPTED:
+        return "interrupted"
+    if queue_status == "failed":
+        return "failed"
+    if queue_status in {"completed", "postprocess_completed"} or queue == QUEUE_COMPLETED:
+        return "success"
+    if queue_status in {
+        "md_completed",
+        "submitted_to_md",
+        "prepare_completed",
+        "infer_completed",
+        "submitted_to_prepare",
+        "submitted_to_infer",
+        "submitted_to_postprocess",
+        "waiting_for_infer_service",
+        "infer_service_submitted",
+    }:
+        return "running"
+    if queue_status in {"queued_for_md", "queued_for_prepare", "queued_for_infer", "queued_for_postprocess"}:
+        return "queued"
+    return "queued"
+
+
+def _predict_submission_public_state(counts: dict[str, int], *, total: int) -> str:
+    if counts["failed"] > 0:
+        return (
+            "failed"
+            if counts["success"] == 0 and counts["running"] == 0 and counts["queued"] == 0 and counts["interrupted"] == 0
+            else "partial_failed"
+        )
+    if counts["running"] > 0:
+        return "running"
+    if counts["queued"] > 0:
+        return "queued"
+    if counts["interrupted"] > 0 and counts["success"] == 0:
+        return "interrupted"
+    if counts["interrupted"] > 0:
+        return "partial_interrupted"
+    if counts["success"] == total and total > 0:
+        return "success"
+    return "queued"
+
+
+def _predict_submission_report_ready(counts: dict[str, int], *, state: str) -> bool:
+    if state not in TERMINAL_PREDICT_SUBMISSION_STATES:
+        return False
+    return all(max(0, int(counts.get(key, 0) or 0)) == 0 for key in NONTERMINAL_PREDICT_SUMMARY_KEYS)
+
+
+def _predict_submission_lock_key(submission_id: str) -> str:
+    return f"{PREDICT_SUBMISSION_LOCK_PREFIX}{submission_id}"
+
+
+def _acquire_predict_submission_lock(submission_id: str, *, timeout_s: float = 10.0, ttl_s: int = 300) -> str | None:
+    token = str(uuid.uuid4())
+    key = _predict_submission_lock_key(submission_id)
+    deadline = time.time() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            acquired = redis_client.set(key, token, nx=True, ex=max(1, int(ttl_s)))
+        except TypeError:
+            acquired = redis_client.setnx(key, token)
+        if acquired:
+            return token
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
+def _release_predict_submission_lock(submission_id: str, token: str | None) -> None:
+    if not token:
+        return
+    key = _predict_submission_lock_key(submission_id)
+    try:
+        current = redis_client.get(key)
+    except Exception:
+        current = None
+    if current is not None and str(current) != str(token):
+        return
+    try:
+        redis_client.delete(key)
+    except Exception:
+        logger.debug("failed to release predict submission lock | submission_id=%s", submission_id, exc_info=True)
+
+
+def _coerce_predict_counts(summary: dict[str, Any], *, total: int) -> dict[str, int]:
+    counts = {
+        "queued": max(0, int(summary.get("queued", 0) or 0)),
+        "running": max(0, int(summary.get("running", 0) or 0)),
+        "success": max(0, int(summary.get("success", 0) or 0)),
+        "failed": max(0, int(summary.get("failed", 0) or 0)),
+        "interrupted": max(0, int(summary.get("interrupted", 0) or 0)),
+    }
+    current = sum(counts.values())
+    if total > 0 and current < total:
+        counts["queued"] += total - current
+    return counts
+
+
+def _predict_summary_counts_from_workflows(workflow_ids: list[str]) -> tuple[dict[str, int], dict[str, str]]:
+    counts = {"queued": 0, "running": 0, "success": 0, "failed": 0, "interrupted": 0}
+    terminal_states: dict[str, str] = {}
+    for workflow_id in workflow_ids:
+        status = task_status(workflow_id)
+        if status is None:
+            counts["queued"] += 1
+            continue
+        state = _predict_workflow_public_state(status)
+        counts[state] += 1
+        if state in {"success", "failed", "interrupted"}:
+            terminal_states[workflow_id] = state
+    return counts, terminal_states
+
+
+def _decrement_predict_nonterminal_count(counts: dict[str, int]) -> None:
+    if counts.get("running", 0) > 0:
+        counts["running"] -= 1
+        return
+    if counts.get("queued", 0) > 0:
+        counts["queued"] -= 1
+
+
+def _update_predict_submission_after_workflow_terminal(
+    *,
+    task_id: str,
+    data: dict[str, Any],
+    terminal_state: str,
+) -> bool:
+    if _workflow_is_train_submission(data):
+        return False
+    if terminal_state not in {"success", "failed", "interrupted"}:
+        return False
+    submission_id = _workflow_submission_id(data)
+    if submission_id is None:
+        return False
+
+    token = _acquire_predict_submission_lock(submission_id)
+    if token is None:
+        logger.warning("could not acquire predict submission lock | submission_id=%s", submission_id)
+        return False
+    try:
+        submission = _load_submission_payload(submission_id)
+        if submission is None:
+            return False
+        config = submission.get("config")
+        if isinstance(config, dict) and str(config.get("mode", "predict")).strip().lower() == "train":
+            return False
+
+        workflow_ids = [str(item) for item in submission.get("workflow_ids", [])]
+        if workflow_ids and task_id not in workflow_ids:
+            return False
+        stored_summary = dict(submission.get("summary") or {})
+        total = len(workflow_ids) or int(stored_summary.get("total", 0) or 0)
+        counts = _coerce_predict_counts(stored_summary, total=total)
+        terminal_states = {
+            str(key): str(value)
+            for key, value in dict(submission.get("terminal_workflow_states") or {}).items()
+            if str(value) in {"success", "failed", "interrupted"}
+        }
+
+        previous = terminal_states.get(task_id)
+        if previous == terminal_state:
+            return False
+        if previous in {"success", "failed", "interrupted"}:
+            counts[previous] = max(0, counts.get(previous, 0) - 1)
+        else:
+            _decrement_predict_nonterminal_count(counts)
+        counts[terminal_state] = counts.get(terminal_state, 0) + 1
+        terminal_states[task_id] = terminal_state
+
+        if total > 0 and sum(counts.values()) > total:
+            counts, terminal_states = _predict_summary_counts_from_workflows(workflow_ids)
+        elif total > 0 and sum(counts.values()) < total:
+            counts["queued"] += total - sum(counts.values())
+
+        state = _predict_submission_public_state(counts, total=total)
+        summary = {"total": total, **counts}
+        old_state = str(submission.get("state", "")).strip().lower()
+        old_summary = dict(submission.get("summary") or {})
+        old_terminal_states = dict(submission.get("terminal_workflow_states") or {})
+
+        submission["state"] = state
+        submission["summary"] = summary
+        submission["terminal_workflow_states"] = terminal_states
+        if _predict_submission_report_ready(counts, state=state) and not _has_materialized_submission_report(submission):
+            submission["report_status"] = "pending"
+        if old_state != state or old_summary != summary or old_terminal_states != terminal_states:
+            submission["updated_at"] = time.time()
+            _persist_submission_payload(submission)
+            return True
+        return False
+    finally:
+        _release_predict_submission_lock(submission_id, token)
+
+
+def _has_materialized_submission_report(submission: dict[str, Any]) -> bool:
+    report_json = Path(str(submission.get("report_json") or "")).expanduser()
+    report_md = Path(str(submission.get("report_md") or "")).expanduser()
+    return bool(str(submission.get("report_json") or "").strip()) and bool(str(submission.get("report_md") or "").strip()) and report_json.exists() and report_md.exists()
+
+
+def _process_predict_submissions() -> int:
+    processed = 0
+    for submission in _iter_submission_payloads():
+        config = submission.get("config")
+        if not isinstance(config, dict):
+            continue
+        if str(config.get("mode", "predict")).strip().lower() == "train":
+            continue
+
+        submission_id = str(submission.get("id") or "").strip()
+        if not submission_id:
+            continue
+
+        expansion = submission.get("expansion")
+        expansion_status = (
+            str(expansion.get("status", "")).strip().lower()
+            if isinstance(expansion, dict)
+            else ""
+        )
+        if expansion_status in {"queued", "running"}:
+            continue
+
+        submission_counted = False
+        token = _acquire_predict_submission_lock(submission_id)
+        if token is None:
+            logger.warning("could not acquire predict submission lock | submission_id=%s", submission_id)
+            continue
+        try:
+            latest = _load_submission_payload(submission_id)
+            if latest is None:
+                continue
+            config = latest.get("config")
+            if not isinstance(config, dict):
+                continue
+            if str(config.get("mode", "predict")).strip().lower() == "train":
+                continue
+            expansion = latest.get("expansion")
+            expansion_status = (
+                str(expansion.get("status", "")).strip().lower()
+                if isinstance(expansion, dict)
+                else ""
+            )
+            if expansion_status in {"queued", "running"}:
+                continue
+
+            workflow_ids = [str(item) for item in latest.get("workflow_ids", [])]
+            counts, terminal_states = _predict_summary_counts_from_workflows(workflow_ids)
+            total = len(workflow_ids)
+            state = _predict_submission_public_state(counts, total=total)
+            summary = {"total": total, **counts}
+
+            old_state = str(latest.get("state", "")).strip().lower()
+            old_summary = dict(latest.get("summary") or {})
+            old_terminal_states = dict(latest.get("terminal_workflow_states") or {})
+            state_changed = old_state != state or old_summary != summary or old_terminal_states != terminal_states
+
+            latest["state"] = state
+            latest["summary"] = summary
+            latest["terminal_workflow_states"] = terminal_states
+            should_refresh_report = _predict_submission_report_ready(counts, state=state) and (
+                state_changed or not _has_materialized_submission_report(latest)
+            )
+            if should_refresh_report and not _has_materialized_submission_report(latest):
+                latest["report_status"] = "pending"
+            if state_changed:
+                latest["updated_at"] = time.time()
+                _persist_submission_payload(latest)
+                processed += 1
+                submission_counted = True
+            submission = latest
+        finally:
+            _release_predict_submission_lock(submission_id, token)
+
+        report_changed = False
+        if should_refresh_report:
+            try:
+                report_paths = ensure_submission_report(submission, force=state_changed)
+            except Exception as exc:
+                logger.warning("predict submission report generation failed | submission_id=%s | error=%s", submission_id, exc)
+            else:
+                if report_paths is not None:
+                    report_json = str(report_paths[0])
+                    report_md = str(report_paths[1])
+                    token = _acquire_predict_submission_lock(submission_id)
+                    if token is None:
+                        logger.warning("could not acquire predict submission lock for report paths | submission_id=%s", submission_id)
+                        continue
+                    try:
+                        latest = _load_submission_payload(submission_id) or submission
+                        old_report_status = str(latest.get("report_status", "")).strip().lower()
+                        report_changed = (
+                            latest.get("report_json") != report_json
+                            or latest.get("report_md") != report_md
+                            or old_report_status != "completed"
+                        )
+                        latest["report_json"] = report_json
+                        latest["report_md"] = report_md
+                        latest["report_status"] = "completed"
+                        if report_changed:
+                            latest["updated_at"] = time.time()
+                            _persist_submission_payload(latest)
+                            if not submission_counted:
+                                processed += 1
+                                submission_counted = True
+                    finally:
+                        _release_predict_submission_lock(submission_id, token)
     return processed
 
 
@@ -2433,6 +3151,21 @@ def _stage_job_state(job_id: str) -> str:
         return "unknown"
 
 
+def _stage_job_state_map(job_ids: Any) -> dict[str, str]:
+    clean_ids = [str(job_id) for job_id in job_ids if str(job_id or "").strip()]
+    if not clean_ids:
+        return {}
+    try:
+        refreshed = stage_job_manager.refresh_jobs(clean_ids)
+    except Exception as exc:
+        logger.warning("batched stage job refresh failed; falling back to per-job refresh: %s", exc)
+        return {job_id: _stage_job_state(job_id) for job_id in clean_ids}
+    return {
+        str(job_id): str(payload.get("state", "unknown")).strip().lower()
+        for job_id, payload in refreshed.items()
+    }
+
+
 def _stage_job_error(job_id: str) -> str:
     try:
         record = stage_job_manager.get_job(job_id)
@@ -2446,6 +3179,29 @@ def _stage_job_error(job_id: str) -> str:
     return f"stage job failed: {job_id}"
 
 
+def _reconcile_stage_job_terminal_state(job_id: str, state: str) -> tuple[str, dict[str, Any] | None]:
+    normalized_state = str(state or "unknown").strip().lower()
+    if not str(job_id or "").strip():
+        return normalized_state, None
+    result: dict[str, Any] | None = None
+    if normalized_state not in TERMINAL_JOB_STATES:
+        return normalized_state, None
+    try:
+        result = stage_job_manager.get_result(job_id)
+    except KeyError:
+        return "unknown", None
+    if isinstance(result, dict):
+        result_status = str(result.get("status", "")).strip().lower()
+        if result_status == "success":
+            return "success", result
+        if result_status == "failed":
+            return "failed", result
+    latest_state = _stage_job_state(job_id)
+    if latest_state == "success" and result is None:
+        result = stage_job_manager.get_result(job_id)
+    return latest_state, result
+
+
 def _load_queue_payloads(queue_name: str) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for task_id, raw in redis_client.hgetall(queue_name).items():
@@ -2456,7 +3212,105 @@ def _load_queue_payloads(queue_name: str) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _queue_order_key(queue_name: str) -> str:
+    return f"{queue_name}{QUEUE_ORDER_SUFFIX}"
+
+
+def _queue_order_score(data: dict[str, Any]) -> float:
+    try:
+        return float(data.get("created_at", data.get("updated_at", time.time())) or time.time())
+    except Exception:
+        return time.time()
+
+
+def _queue_order_supported() -> bool:
+    return all(hasattr(redis_client, name) for name in ("zadd", "zcard", "zrange", "zrem", "hlen", "hmget"))
+
+
+def _ensure_queue_order_index(queue_name: str) -> None:
+    if not _queue_order_supported():
+        return
+    order_key = _queue_order_key(queue_name)
+    if int(redis_client.zcard(order_key) or 0) >= int(redis_client.hlen(queue_name) or 0):
+        return
+    items = _load_queue_payloads(queue_name)
+    with redis_client.pipeline() as pipe:
+        pipe.delete(order_key)
+        if items:
+            pipe.zadd(order_key, {task_id: _queue_order_score(data) for task_id, data in items.items()})
+        pipe.execute()
+
+
+def _load_ordered_stage_candidates(
+    queue_name: str,
+    *,
+    stage: str,
+    limit: int | None,
+) -> list[tuple[str, dict[str, Any], float]]:
+    if not _queue_order_supported():
+        selected: list[tuple[str, dict[str, Any], float]] = []
+        for task_id, data in sorted(_load_queue_payloads(queue_name).items(), key=lambda item: _queue_order_score(item[1])):
+            if str(data.get("status", "")).strip().lower() == "interrupted":
+                continue
+            if data.get(f"{stage}_job_id"):
+                continue
+            selected.append((task_id, data, _queue_order_score(data)))
+            if limit is not None and len(selected) >= max(0, int(limit)):
+                break
+        return selected
+
+    _ensure_queue_order_index(queue_name)
+    order_key = _queue_order_key(queue_name)
+    selected: list[tuple[str, dict[str, Any], float]] = []
+    start = 0
+    chunk_size = max(64, min(1024, int(limit or 1024)))
+    while limit is None or len(selected) < max(0, int(limit)):
+        stop = start + chunk_size - 1
+        task_ids = [str(item) for item in redis_client.zrange(order_key, start, stop)]
+        if not task_ids:
+            break
+        payloads = redis_client.hmget(queue_name, task_ids)
+        stale_task_ids: list[str] = []
+        for task_id, raw in zip(task_ids, payloads):
+            if raw is None:
+                stale_task_ids.append(task_id)
+                continue
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if str(data.get("status", "")).strip().lower() == "interrupted":
+                continue
+            if data.get(f"{stage}_job_id"):
+                continue
+            selected.append((task_id, data, _queue_order_score(data)))
+            if limit is not None and len(selected) >= max(0, int(limit)):
+                break
+        if stale_task_ids:
+            redis_client.zrem(order_key, *stale_task_ids)
+        if len(task_ids) < chunk_size:
+            break
+        start += chunk_size
+    return selected
+
+
 def _move_task(task_id: str, from_queue: str, to_queue: str, data: dict[str, Any]) -> bool:
+    if not hasattr(redis_client, "pipeline"):
+        if not redis_client.hexists(from_queue, task_id):
+            if from_queue == to_queue:
+                _store_task(to_queue, task_id, data)
+                return True
+            return False
+        if from_queue != to_queue:
+            redis_client.hdel(from_queue, task_id)
+            if _queue_order_supported():
+                redis_client.zrem(_queue_order_key(from_queue), task_id)
+        redis_client.hset(to_queue, task_id, json.dumps(data))
+        if _queue_order_supported():
+            redis_client.zadd(_queue_order_key(to_queue), {task_id: _queue_order_score(data)})
+        _persist_task_snapshot(to_queue, task_id, data)
+        return True
+
     max_retries = 3
     payload = json.dumps(data)
     for _attempt in range(max_retries):
@@ -2472,7 +3326,11 @@ def _move_task(task_id: str, from_queue: str, to_queue: str, data: dict[str, Any
                 pipe.multi()
                 if from_queue != to_queue:
                     pipe.hdel(from_queue, task_id)
+                    if _queue_order_supported() and hasattr(pipe, "zrem"):
+                        pipe.zrem(_queue_order_key(from_queue), task_id)
                 pipe.hset(to_queue, task_id, payload)
+                if _queue_order_supported() and hasattr(pipe, "zadd"):
+                    pipe.zadd(_queue_order_key(to_queue), {task_id: _queue_order_score(data)})
                 results = pipe.execute()
                 if results:
                     _persist_task_snapshot(to_queue, task_id, data)
@@ -2560,7 +3418,17 @@ def _persist_task_snapshot(queue_name: str, task_id: str, data: dict[str, Any]) 
 
 
 def _store_task(queue_name: str, task_id: str, data: dict[str, Any]) -> None:
-    redis_client.hset(queue_name, task_id, json.dumps(data))
+    if not hasattr(redis_client, "pipeline"):
+        redis_client.hset(queue_name, task_id, json.dumps(data))
+        if _queue_order_supported():
+            redis_client.zadd(_queue_order_key(queue_name), {task_id: _queue_order_score(data)})
+        _persist_task_snapshot(queue_name, task_id, data)
+        return
+    with redis_client.pipeline() as pipe:
+        pipe.hset(queue_name, task_id, json.dumps(data))
+        if _queue_order_supported() and hasattr(pipe, "zadd"):
+            pipe.zadd(_queue_order_key(queue_name), {task_id: _queue_order_score(data)})
+        pipe.execute()
     _persist_task_snapshot(queue_name, task_id, data)
 
 

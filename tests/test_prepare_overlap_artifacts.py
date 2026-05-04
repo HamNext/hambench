@@ -67,6 +67,25 @@ def test_prepare_rejects_missing_overlap() -> None:
         _canonicalize_graph_for_hamnet(graph, config=PrepareConfig(openmx_nao_max=2))
 
 
+def test_prepare_rejects_zero_active_onsite_overlap_diagonal() -> None:
+    nao_max = 14
+    block_dim = nao_max * nao_max
+    graph = {
+        "z": np.array([14], dtype=np.int64),
+        "pos": np.zeros((1, 3), dtype=np.float32),
+        "cell": np.eye(3, dtype=np.float32),
+        "edge_index": np.zeros((2, 0), dtype=np.int64),
+        "cell_shift": np.zeros((0, 3), dtype=np.int64),
+        "nbr_shift": np.zeros((0, 3), dtype=np.float32),
+        "inv_edge_idx": np.zeros((0,), dtype=np.int64),
+        "overlap": np.zeros((1, block_dim), dtype=np.float32),
+        "R": np.zeros((3, 1, block_dim), dtype=np.float32),
+    }
+
+    with pytest.raises(ValueError, match="invalid onsite overlap diagonal"):
+        _canonicalize_graph_for_hamnet(graph, config=PrepareConfig(openmx_nao_max=nao_max))
+
+
 def test_prepare_rejects_missing_r_matrix() -> None:
     graph = _graph_payload()
     graph.pop("R")
@@ -90,14 +109,10 @@ def test_save_prediction_artifacts_keeps_prepare_overlap_in_pair_graph(tmp_path:
 
     assert artifacts.prediction_hamiltonian_path == (tmp_path / "prediction" / "prediction_hamiltonian.npy").resolve()
     assert artifacts.graph_data_path == (tmp_path / "graph" / "graph_data.npz").resolve()
-    assert artifacts.hamiltonian_output_npz_path == (tmp_path / "prediction" / "hamiltonian_output.npz").resolve()
+    assert artifacts.hamiltonian_output_npz_path is None
 
     with np.load(artifacts.graph_data_path, allow_pickle=True) as npz:
         assert np.allclose(npz["Son"], graph["Son"])
         assert np.allclose(npz["Soff"], graph["Soff"])
         assert np.allclose(npz["overlap"], graph["overlap"])
         assert np.allclose(npz["R"], graph["R"])
-
-    with np.load(artifacts.hamiltonian_output_npz_path, allow_pickle=False) as npz:
-        assert np.allclose(npz["Son"], predicted_son)
-        assert np.allclose(npz["Soff"], predicted_soff)

@@ -47,6 +47,7 @@ def _default_periodic_tasks() -> dict[str, float]:
         "dispatch_md_interval": 2.0,
         "dispatch_prepare_interval": 2.0,
         "poll_stage_interval": 2.0,
+        "process_submission_interval": 10.0,
         "dispatch_infer_interval": 2.0,
         "dispatch_postprocess_interval": 2.0,
         "cleanup_interval": 60.0,
@@ -74,8 +75,13 @@ def _default_hot_infer() -> dict[str, Any]:
         "startup_timeout": 300.0,
         "max_startup_age_sec": 300.0,
         "request_timeout": 60.0,
+        "status_timeout": 5.0,
         "idle_ttl_sec": 1800.0,
         "max_workers": 1,
+        "batch_wait_ms": 100,
+        "max_batch_cases": 0,
+        "max_batch_atoms": 4096,
+        "max_batch_edges": 131072,
     }
 
 
@@ -179,8 +185,13 @@ def build_orchestrator_config(section: dict[str, Any], *, base_dir: Path) -> Orc
     hot_infer["startup_timeout"] = float(hot_infer.get("startup_timeout", 300.0))
     hot_infer["max_startup_age_sec"] = float(hot_infer.get("max_startup_age_sec", hot_infer["startup_timeout"]))
     hot_infer["request_timeout"] = float(hot_infer.get("request_timeout", 60.0))
+    hot_infer["status_timeout"] = float(hot_infer.get("status_timeout", 5.0))
     hot_infer["idle_ttl_sec"] = float(hot_infer.get("idle_ttl_sec", 1800.0))
     hot_infer["max_workers"] = int(hot_infer.get("max_workers", 1))
+    hot_infer["batch_wait_ms"] = max(0, int(hot_infer.get("batch_wait_ms", 100)))
+    hot_infer["max_batch_cases"] = max(0, int(hot_infer.get("max_batch_cases", 0)))
+    hot_infer["max_batch_atoms"] = max(0, int(hot_infer.get("max_batch_atoms", 4096)))
+    hot_infer["max_batch_edges"] = max(0, int(hot_infer.get("max_batch_edges", 131072)))
 
     default_slurm = {
         "ntasks": int(data.get("default_slurm_ntasks", data.get("slurm_ntasks", 1))),

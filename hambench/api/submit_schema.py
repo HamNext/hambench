@@ -21,14 +21,26 @@ ALLOWED_SUBMIT_CONFIG_KEYS = frozenset(
         "model",
         "nao_max",
         "out",
+        "input_source",
         "supercell",
         "openmx_scf_max_iter",
         "openmx_ncpus",
+        "prepare_ntasks",
         "molecular_dynamics",
+        "hamkit_tasks",
+        "hamkit_task_options",
+        "infer_partition",
     }
 )
 REQUIRED_SUBMIT_CONFIG_KEYS = ("mode", "structures", "out")
 ALLOWED_SUBMIT_REQUEST_KEYS = frozenset({"config", "upload_dir"})
+OPENMX_DFT_FORBIDDEN_CONFIG_KEYS = (
+    "supercell",
+    "openmx_scf_max_iter",
+    "openmx_ncpus",
+    "prepare_ntasks",
+    "molecular_dynamics",
+)
 
 
 def infer_submission_kind(payload: dict[str, Any], *, command_container: str) -> str:
@@ -70,14 +82,23 @@ def normalize_submit_config(
     config = _as_mapping(section, field="submit config")
     _validate_submit_config_keys(config)
     mode = _normalize_mode(config.get("mode"))
+    input_source = _normalize_input_source(config.get("input_source"))
 
     normalized: dict[str, Any] = {
         "mode": mode,
         "structures": str(_resolve_path(config["structures"], base_dir=base_dir)),
         "out": str(_resolve_path(config["out"], base_dir=base_dir)),
-        "supercell": _normalize_supercell(config.get("supercell")),
-        "molecular_dynamics": _coerce_bool(config.get("molecular_dynamics", False), field="molecular_dynamics"),
+        "input_source": input_source,
     }
+
+    if input_source == "openmx_dft":
+        _reject_openmx_dft_options(config)
+    else:
+        normalized["supercell"] = _normalize_supercell(config.get("supercell"))
+        normalized["molecular_dynamics"] = _coerce_bool(
+            config.get("molecular_dynamics", False),
+            field="molecular_dynamics",
+        )
 
     openmx_scf_max_iter: int | None = None
     if config.get("openmx_scf_max_iter") not in (None, ""):
@@ -93,6 +114,21 @@ def normalize_submit_config(
             field="openmx_ncpus",
             minimum=1,
         )
+    if config.get("prepare_ntasks") not in (None, ""):
+        normalized["prepare_ntasks"] = _coerce_int(
+            config["prepare_ntasks"],
+            field="prepare_ntasks",
+            minimum=1,
+        )
+    if config.get("hamkit_tasks") not in (None, ""):
+        normalized["hamkit_tasks"] = _normalize_task_list(config["hamkit_tasks"], field="hamkit_tasks")
+    if config.get("hamkit_task_options") not in (None, ""):
+        normalized["hamkit_task_options"] = _as_mapping(
+            config["hamkit_task_options"],
+            field="hamkit_task_options",
+        )
+    if config.get("infer_partition") not in (None, ""):
+        normalized["infer_partition"] = str(config["infer_partition"]).strip()
 
     model_raw = config.get("model")
     nao_max_raw = config.get("nao_max")
@@ -110,7 +146,7 @@ def normalize_submit_config(
         raise ValueError("train mode accepts either model or nao_max, not both")
     if model_raw in (None, "") and nao_max_raw in (None, ""):
         raise ValueError("train mode requires either model or nao_max")
-    if openmx_scf_max_iter is None or openmx_scf_max_iter <= 0:
+    if input_source != "openmx_dft" and (openmx_scf_max_iter is None or openmx_scf_max_iter <= 0):
         raise ValueError("train mode requires openmx_scf_max_iter > 0")
 
     if model_raw not in (None, ""):
@@ -139,6 +175,15 @@ def _validate_submit_config_keys(config: Mapping[str, Any]) -> None:
     missing = [key for key in REQUIRED_SUBMIT_CONFIG_KEYS if config.get(key) in (None, "")]
     if missing:
         raise ValueError(f"workflow config missing required key(s): {', '.join(missing)}")
+
+
+def _reject_openmx_dft_options(config: Mapping[str, Any]) -> None:
+    invalid = [key for key in OPENMX_DFT_FORBIDDEN_CONFIG_KEYS if key in config]
+    if invalid:
+        raise ValueError(
+            "input_source=openmx_dft does not accept config key(s): "
+            + ", ".join(invalid)
+        )
 
 
 def _as_mapping(value: Any, *, field: str) -> dict[str, Any]:
@@ -208,10 +253,42 @@ def _normalize_supercell(value: Any) -> list[int]:
     ]
 
 
+def _normalize_task_list(value: Any, *, field: str) -> list[str]:
+    if isinstance(value, str):
+        tasks = [item.strip() for item in value.split(",") if item.strip()]
+    elif isinstance(value, Sequence):
+        tasks = [str(item).strip() for item in value if str(item).strip()]
+    else:
+        raise ValueError(f"{field} must be a comma-separated string or YAML list")
+    if not tasks:
+        raise ValueError(f"{field} must contain at least one task")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tasks:
+        task = raw.lower().replace("-", "_")
+        if task == "dos":
+            task = "pdos"
+        elif task == "optical":
+            task = "optical_conductivity"
+        if task not in seen:
+            out.append(task)
+            seen.add(task)
+    return out
+
+
 def _normalize_mode(value: Any) -> str:
     if value in (None, ""):
         raise ValueError("workflow config missing required key(s): mode")
     normalized = str(value).strip().lower()
     if normalized not in {"predict", "train"}:
         raise ValueError(f"mode must be 'predict' or 'train', got: {value!r}")
+    return normalized
+
+
+def _normalize_input_source(value: Any) -> str:
+    if value in (None, ""):
+        return "structure"
+    normalized = str(value).strip().lower()
+    if normalized not in {"structure", "openmx_dft"}:
+        raise ValueError(f"input_source must be 'structure' or 'openmx_dft', got: {value!r}")
     return normalized

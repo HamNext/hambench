@@ -36,11 +36,17 @@ def stage_slurm_options(
 def stage_partition(workflow_params: dict[str, Any], *, stage: str) -> str:
     """Return the logical partition selector for a stage.
 
-    Hambench currently keeps this simple and lets the partition module choose a
-    concrete Slurm partition from the cached inventory.
+    By default Hambench lets the partition module choose a concrete Slurm
+    partition from the cached inventory. A stage-specific partition key can pin
+    one stage when a workflow needs a particular resource class.
     """
-    del workflow_params, stage
-    return "auto"
+    value = first_set(
+        workflow_params.get(f"{stage}_partition"),
+        workflow_params.get(f"{stage}_slurm_partition"),
+    )
+    if value is None:
+        return "auto"
+    return str(value)
 
 
 def stage_slurm_module(workflow_params: dict[str, Any], *, stage: str, default_slurm: dict[str, Any]) -> str | None:
@@ -85,15 +91,18 @@ def stage_slurm_ntasks(
             1,
         )
     elif stage == "prepare":
-        value = first_set(
-            workflow_params.get("prepare_slurm_ntasks"),
-            workflow_params.get("prepare_ntasks"),
-            workflow_params.get("openmx_ncpus"),
-            workflow_params.get("prepare_ncpus"),
-            ncpus_hint,
-            default_slurm.get("ntasks"),
-            1,
-        )
+        if str(workflow_params.get("input_source") or "structure").strip().lower() == "openmx_dft":
+            value = 1
+        else:
+            value = first_set(
+                workflow_params.get("prepare_slurm_ntasks"),
+                workflow_params.get("prepare_ntasks"),
+                workflow_params.get("openmx_ncpus"),
+                workflow_params.get("prepare_ncpus"),
+                ncpus_hint,
+                default_slurm.get("ntasks"),
+                1,
+            )
     elif stage == "train":
         value = first_set(
             workflow_params.get("train_slurm_ntasks"),
@@ -104,9 +113,6 @@ def stage_slurm_ntasks(
         value = first_set(
             workflow_params.get("postprocess_slurm_ntasks"),
             workflow_params.get("postprocess_ntasks"),
-            workflow_params.get("postprocess_ncpus"),
-            workflow_params.get("ncpus"),
-            ncpus_hint,
             default_slurm.get("ntasks"),
             1,
         )

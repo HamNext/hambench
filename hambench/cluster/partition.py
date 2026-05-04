@@ -11,6 +11,7 @@ import logging
 import re
 import subprocess
 import time
+from getpass import getuser
 from typing import Any, Iterable, Sequence
 
 import redis
@@ -72,10 +73,12 @@ def reserve_best_partition(
     requested_cpus = max(0, int(ncpus))
     requested_gpus = max(0, int(gpus))
     cached = _load_partition_records(redis_client, partitions_key=partitions_key)
+    refreshed_once = False
     if not cached:
         try:
             update_slurm_partition_status_cache(redis_client, partitions_key=partitions_key)
             cached = _load_partition_records(redis_client, partitions_key=partitions_key)
+            refreshed_once = True
         except Exception as exc:
             logger.warning("failed to refresh slurm partition cache: %s", exc)
 
@@ -87,6 +90,20 @@ def reserve_best_partition(
         preferred_partitions=default_partition,
         require_available=require_available,
     )
+    if not selected and not refreshed_once:
+        try:
+            update_slurm_partition_status_cache(redis_client, partitions_key=partitions_key)
+            cached = _load_partition_records(redis_client, partitions_key=partitions_key)
+            selected = _select_partition_name(
+                cached,
+                ncpus=requested_cpus,
+                gpus=requested_gpus,
+                partition_type=partition_type,
+                preferred_partitions=default_partition,
+                require_available=require_available,
+            )
+        except Exception as exc:
+            logger.warning("failed to refresh slurm partition cache: %s", exc)
     if not selected:
         if require_available and cached:
             raise InsufficientSlurmResourcesError(
@@ -259,6 +276,7 @@ def _scan_partition_inventory_from_nodes() -> dict[str, dict[str, Any]]:
             if current.get("gres") in (None, "") and gres:
                 current["gres"] = gres
 
+    _apply_pending_partition_demands(aggregated)
     normalized: dict[str, dict[str, Any]] = {}
     for name, payload in aggregated.items():
         states = sorted(str(item) for item in payload.pop("states", set()) if str(item).strip())
@@ -325,6 +343,7 @@ def _scan_partition_inventory_from_sinfo() -> dict[str, dict[str, Any]]:
         if current.get("gres") in (None, "") and gres:
             current["gres"] = gres
 
+    _apply_pending_partition_demands(aggregated)
     normalized: dict[str, dict[str, Any]] = {}
     for name, payload in aggregated.items():
         states = sorted(str(item) for item in payload.pop("states", set()) if str(item).strip())
@@ -332,6 +351,57 @@ def _scan_partition_inventory_from_sinfo() -> dict[str, dict[str, Any]]:
         payload["state"] = "aggregated"
         normalized[name] = payload
     return normalized
+
+
+def _apply_pending_partition_demands(aggregated: dict[str, dict[str, Any]]) -> None:
+    pending_by_partition = _scan_pending_partition_cpu_demand()
+    for partition_name, pending_cpus in pending_by_partition.items():
+        current = aggregated.get(partition_name)
+        if current is None:
+            continue
+        current["pending_cpus"] = int(pending_cpus)
+        current["idle_cpus"] = max(0, int(current.get("idle_cpus", 0)) - int(pending_cpus))
+    for payload in aggregated.values():
+        payload.setdefault("pending_cpus", 0)
+
+
+def _scan_pending_partition_cpu_demand() -> dict[str, int]:
+    current_user = _current_slurm_user()
+    if not current_user:
+        return {}
+    try:
+        proc = subprocess.run(
+            ["squeue", "-h", "-o", "%P|%u|%T|%C"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except Exception:
+        return {}
+
+    pending_by_partition: dict[str, int] = {}
+    for raw_line in (proc.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("|")
+        if len(parts) != 4:
+            continue
+        partition_raw, user_raw, state_raw, cpus_raw = parts
+        if str(user_raw).strip() != current_user:
+            continue
+        state = str(state_raw).strip().upper()
+        if state != "PENDING":
+            continue
+        partition_name = _normalize_partition_name(str(partition_raw).split(",", 1)[0])
+        if not partition_name:
+            continue
+        pending_by_partition[partition_name] = pending_by_partition.get(partition_name, 0) + max(0, _safe_int(cpus_raw))
+    return pending_by_partition
+
+
+def _current_slurm_user() -> str:
+    return str(getuser() or "").strip()
 
 
 def _normalize_partition_name(value: str | None) -> str:

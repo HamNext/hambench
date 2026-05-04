@@ -9,9 +9,13 @@ from hambench.report.writer import write_run_report
 from hambench.runner.adapters import _rewrite_band_outputs_midgap
 from hambench.runner.pipeline import (
     _compute_band_comparison_limits,
+    _compare_with_dft_absorption,
     _compare_with_dft_berry_curvature,
+    _compare_with_dft_band_structure,
+    _compare_with_dft_dos,
     _aggregate_dft_hamiltonian_metrics,
     _compare_with_dft_hamiltonian,
+    _compare_with_dft_polarization,
     _write_band_comparison_plot,
     _write_band_overlay_plot,
     _plot_band_lines,
@@ -78,6 +82,45 @@ def test_compare_with_dft_hamiltonian_masks_basis_and_writes_artifacts(tmp_path:
     assert aggregated["relative_error_p95"] == 0.25
 
 
+def test_compare_with_dft_hamiltonian_subtracts_zero_point_shift(tmp_path: Path) -> None:
+    nao_max = 14
+    block_dim = nao_max * nao_max
+    dft_h = np.full((1, block_dim), 2.0, dtype=np.float32)
+    overlap = np.zeros((1, block_dim), dtype=np.float32)
+    pred_h = dft_h.copy()
+
+    valid_cols = np.array([0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], dtype=np.int64)
+    valid_flat = np.array([row * nao_max + col for row in valid_cols for col in valid_cols], dtype=np.int64)
+    overlap[0, valid_flat] = 1.0
+    pred_h[0, valid_flat] = dft_h[0, valid_flat] + 0.25
+
+    comparison = _compare_with_dft_hamiltonian(
+        raw_graph={
+            "z": np.array([14], dtype=np.int64),
+            "edge_index": np.zeros((2, 0), dtype=np.int64),
+            "hamiltonian": dft_h,
+            "overlap": overlap,
+        },
+        prediction_h=pred_h,
+        ham_type="openmx",
+        out_dir=tmp_path / "compare_shift",
+    )
+
+    metrics = comparison["metrics"]
+    assert metrics["alignment_applied"] is True
+    assert metrics["zero_point_shift"] == 0.25
+    assert metrics["absolute_error_mae"] == 0.0
+    assert metrics["raw_absolute_error_mae"] == 0.25
+
+    with np.load(comparison["npz_path"], allow_pickle=False) as npz:
+        valid_mask = np.asarray(npz["valid_mask"], dtype=bool)
+        aligned = np.asarray(npz["predicted_hamiltonian_aligned"], dtype=np.float32)
+        raw_abs_error = np.asarray(npz["raw_absolute_error"], dtype=np.float32)
+
+    assert np.allclose(aligned[valid_mask], dft_h[valid_mask])
+    assert np.allclose(raw_abs_error[valid_mask], 0.25)
+
+
 def test_write_run_report_includes_dft_hamiltonian_section(tmp_path: Path) -> None:
     report = {
         "run_id": "demo",
@@ -91,7 +134,10 @@ def test_write_run_report_includes_dft_hamiltonian_section(tmp_path: Path) -> No
                 "predict_fail_count": 0,
                 "band_fail_count": 0,
                 "diag_fail_count": 0,
-                "overlap_anomaly_ratio": 0.0,
+                "overlap_padding_ratio": 0.0,
+                "onsite_overlap_diag_invalid_ratio": 0.0,
+                "onsite_overlap_diag_absdev_median": 0.0,
+                "onsite_overlap_diag_absdev_p95": 0.0,
             },
             "dft_hamiltonian": {
                 "enabled": True,
@@ -118,6 +164,48 @@ def test_write_run_report_includes_dft_hamiltonian_section(tmp_path: Path) -> No
                 "signed_error_mean": 0.1,
                 "correlation_mean": 1.0,
             },
+            "dft_band": {
+                "enabled": True,
+                "cases_compared": 1,
+                "compared_points": 6,
+                "absolute_error_mae": 0.2,
+                "absolute_error_rmse": 0.2,
+                "absolute_error_max": 0.2,
+                "signed_error_mean": 0.2,
+                "band_gap_absolute_error_mean": 0.02,
+                "band_gap_absolute_error_variance": 0.0,
+            },
+        },
+        "statistics": {
+            "dft_hamiltonian": {
+                "enabled": True,
+                "cases_compared": 1,
+                "fields": {
+                    "absolute_error_mae": {
+                        "count": 1,
+                        "mean": 0.5,
+                        "variance": 0.0,
+                        "std": 0.0,
+                        "min": 0.5,
+                        "max": 0.5,
+                    }
+                },
+            },
+            "dft_band": {
+                "enabled": True,
+                "cases_compared": 1,
+                "fields": {
+                    "absolute_error_mae": {
+                        "count": 1,
+                        "mean": 0.2,
+                        "variance": 0.0,
+                        "std": 0.0,
+                        "min": 0.2,
+                        "max": 0.2,
+                    }
+                },
+            },
+            "dft_berry": {"enabled": False, "cases_compared": 0, "fields": {}},
         },
         "cases": [
             {
@@ -137,6 +225,11 @@ def test_write_run_report_includes_dft_hamiltonian_section(tmp_path: Path) -> No
                     "hamkit_dft_berry": "Out/Berry_Curvature",
                     "band_comparison_plot": "band_comparison.png",
                     "band_overlay_plot": "band_overlay.png",
+                    "dft_band_comparison_json": "band_compare.json",
+                    "dft_dos_comparison_json": "dos_compare.json",
+                    "dft_dos_comparison_plot": "dos_comparison.png",
+                    "dft_absorption_comparison_json": "absorption_compare.json",
+                    "dft_absorption_comparison_plot": "absorption_comparison.png",
                 },
                 "metrics": {
                     "dft_hamiltonian": {
@@ -154,6 +247,25 @@ def test_write_run_report_includes_dft_hamiltonian_section(tmp_path: Path) -> No
                         "absolute_error_rmse": 0.1,
                         "correlation": 1.0,
                     },
+                    "dft_band": {
+                        "enabled": True,
+                        "absolute_error_mae": 0.2,
+                        "absolute_error_rmse": 0.2,
+                        "band_gap_absolute_error": 0.02,
+                    },
+                    "dft_dos": {
+                        "enabled": True,
+                        "status": "compared",
+                        "dos_mae": 0.3,
+                        "dos_rmse": 0.4,
+                        "fermi_dos_absolute_error": 0.05,
+                    },
+                    "dft_absorption": {
+                        "enabled": True,
+                        "status": "compared",
+                        "absorption_mae_cm_inv": 10.0,
+                        "absorption_rmse_cm_inv": 12.0,
+                    },
                 },
                 "errors": [],
             }
@@ -162,9 +274,8 @@ def test_write_run_report_includes_dft_hamiltonian_section(tmp_path: Path) -> No
 
     _, md_path = write_run_report(tmp_path, report)
     markdown = md_path.read_text(encoding="utf-8")
-    assert "## DFT Hamiltonian Comparison" in markdown
-    assert "## DFT Berry Curvature Comparison" in markdown
-    assert "- relative_error_p95: 0.25" in markdown
+    assert "- dft_zero_aligned_absolute_error_mae_ev:" in markdown
+    assert "- dft_relative_error_p95: 0.25" in markdown
     assert "- dft_reference_compare: `compare.json`" in markdown
     assert "- dft_reference_compare_npz: `compare.npz`" in markdown
     assert "- hamiltonian_heatmap_plot: `hamiltonian_heatmaps.png`" in markdown
@@ -174,10 +285,23 @@ def test_write_run_report_includes_dft_hamiltonian_section(tmp_path: Path) -> No
     assert "- band_overlay_plot: `band_overlay.png`" in markdown
     assert "- dft_berry_compare: `berry_compare.json`" in markdown
     assert "- dft_berry_compare_npz: `berry_compare.npz`" in markdown
+    assert "- dft_band_compare: `band_compare.json`" in markdown
+    assert "- dft_dos_compare: `dos_compare.json`" in markdown
+    assert "- dft_dos_comparison_plot: `dos_comparison.png`" in markdown
+    assert "- dft_absorption_compare: `absorption_compare.json`" in markdown
+    assert "- dft_absorption_comparison_plot: `absorption_comparison.png`" in markdown
+    assert "- overlap_padding_ratio_mean: 0.0" in markdown
+    assert "- onsite_overlap_diag_invalid_ratio_mean: 0.0" in markdown
+    assert "overlap_anomaly_ratio" not in markdown
 
     json_payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     assert json_payload["metrics"]["dft_hamiltonian"]["enabled"] is True
     assert json_payload["metrics"]["dft_berry"]["enabled"] is True
+    assert (tmp_path / "latex_report" / "report.tex").exists()
+    latex = (tmp_path / "latex_report" / "report.tex").read_text(encoding="utf-8")
+    assert "HamBench Predict Report" in latex
+    assert r"\section{Summary}" in latex
+    assert ("Metric & Value" in latex) or ("Metric & 0 K & Finite T" in latex)
 
 
 def test_compare_with_dft_berry_curvature_uses_kz_zero_slice(tmp_path: Path) -> None:
@@ -291,6 +415,175 @@ def test_write_band_comparison_plot(tmp_path: Path) -> None:
     assert overlay_path.exists()
     assert overlay_path.suffix == ".png"
 
+    band_comparison = _compare_with_dft_band_structure(
+        predicted_band_dir=pred_dir,
+        dft_band_dir=dft_dir,
+        out_dir=tmp_path / "compare",
+    )
+    assert Path(band_comparison["json_path"]).exists()
+    assert band_comparison["metrics"]["enabled"] is True
+    assert band_comparison["metrics"]["compared_points"] == 6
+    assert band_comparison["metrics"]["compared_points_all"] == 6
+    assert band_comparison["metrics"]["comparison_window_mode"] == "dft_fermi_window"
+    assert np.isclose(band_comparison["metrics"]["band_gap_absolute_error"], 0.02)
+
+
+def test_compare_with_dft_band_structure_prioritizes_fermi_window(tmp_path: Path) -> None:
+    def _write_band_dir(base: Path, *, deep_offset: float) -> Path:
+        band_dir = base / "Out" / "Band_Structure"
+        band_dir.mkdir(parents=True, exist_ok=True)
+        x = np.array([0.0, 0.5, 1.0], dtype=np.float64)
+        bands = np.array(
+            [
+                [-5.0 + deep_offset, -0.5, 0.5],
+                [-5.1 + deep_offset, -0.4, 0.6],
+                [-4.9 + deep_offset, -0.3, 0.7],
+            ],
+            dtype=np.float64,
+        )
+        np.savetxt(band_dir / "band.dat", bands)
+        np.savetxt(band_dir / "x_coor_array.dat", x)
+        (band_dir / "high_symmetry_kpoint.dat").write_text("G 0.0 0.0 0.0 0.0 1\n", encoding="utf-8")
+        (band_dir / "band_info.dat").write_text(
+            "\n".join(
+                [
+                    f"{'Fermi Energy (eV):':>31}{0.0:10.4f}",
+                    "",
+                    f"{'Band gap (eV):':>31}{0.0:10.4f}",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        return band_dir
+
+    pred_dir = _write_band_dir(tmp_path / "pred", deep_offset=5.0)
+    dft_dir = _write_band_dir(tmp_path / "dft", deep_offset=0.0)
+
+    band_comparison = _compare_with_dft_band_structure(
+        predicted_band_dir=pred_dir,
+        dft_band_dir=dft_dir,
+        out_dir=tmp_path / "compare",
+    )
+
+    metrics = band_comparison["metrics"]
+    assert metrics["comparison_window_mode"] == "dft_fermi_window"
+    assert metrics["compared_points"] == 6
+    assert metrics["compared_points_all"] == 9
+    assert np.isclose(metrics["absolute_error_mae"], 0.0)
+    assert np.isclose(metrics["absolute_error_mae_all"], 5.0 / 3.0)
+
+
+def test_compare_with_dft_band_structure_falls_back_to_frontier_window(tmp_path: Path) -> None:
+    def _write_band_dir(base: Path, *, shift: float) -> Path:
+        band_dir = base / "Out" / "Band_Structure"
+        band_dir.mkdir(parents=True, exist_ok=True)
+        x = np.array([0.0, 0.5, 1.0], dtype=np.float64)
+        bands = np.array(
+            [
+                [-3.2 + shift, 3.4 + shift],
+                [-3.1 + shift, 3.5 + shift],
+                [-3.3 + shift, 3.6 + shift],
+            ],
+            dtype=np.float64,
+        )
+        np.savetxt(band_dir / "band.dat", bands)
+        np.savetxt(band_dir / "x_coor_array.dat", x)
+        (band_dir / "high_symmetry_kpoint.dat").write_text("G 0.0 0.0 0.0 0.0 1\n", encoding="utf-8")
+        (band_dir / "band_info.dat").write_text(
+            "\n".join(
+                [
+                    f"{'Fermi Energy (eV):':>31}{0.0:10.4f}",
+                    "",
+                    f"{'Band gap (eV):':>31}{6.6:10.4f}",
+                    "",
+                    f"{'VBM (eV):':>31}{-3.1 + shift:10.4f}",
+                    "",
+                    f"{'CBM (eV):':>31}{3.4 + shift:10.4f}",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        return band_dir
+
+    pred_dir = _write_band_dir(tmp_path / "pred", shift=0.1)
+    dft_dir = _write_band_dir(tmp_path / "dft", shift=0.0)
+
+    band_comparison = _compare_with_dft_band_structure(
+        predicted_band_dir=pred_dir,
+        dft_band_dir=dft_dir,
+        out_dir=tmp_path / "compare",
+    )
+
+    metrics = band_comparison["metrics"]
+    assert metrics["dft_alignment_mode"] == "midgap"
+    assert metrics["comparison_alignment_mode"] == "midgap"
+    assert metrics["comparison_window_mode"] == "dft_frontier_window"
+    assert metrics["compared_points"] == 6
+    assert np.isclose(metrics["absolute_error_mae"], 0.0)
+    assert np.isclose(metrics["absolute_error_mae_all"], 0.0)
+
+
+def test_compare_with_dft_band_structure_uses_refined_gap_alignment(tmp_path: Path) -> None:
+    def _write_band_dir(base: Path, *, offset: float, fermi: float, path_gap: float) -> Path:
+        band_dir = base / "Out" / "Band_Structure"
+        band_dir.mkdir(parents=True, exist_ok=True)
+        x = np.array([0.0, 0.5, 1.0], dtype=np.float64)
+        bands = np.array(
+            [
+                [-1.0 + offset, 1.0 + offset],
+                [-0.9 + offset, 1.1 + offset],
+                [-1.1 + offset, 1.2 + offset],
+            ],
+            dtype=np.float64,
+        )
+        np.savetxt(band_dir / "band.dat", bands)
+        np.savetxt(band_dir / "x_coor_array.dat", x)
+        (band_dir / "high_symmetry_kpoint.dat").write_text("G 0.0 0.0 0.0 0.0 1\n", encoding="utf-8")
+        (band_dir / "band_info.dat").write_text(
+            "\n".join(
+                [
+                    f"{'Fermi Energy (eV):':>31}{fermi:10.4f}",
+                    "",
+                    f"{'Band gap (eV):':>31}{path_gap:10.4f}",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        return band_dir
+
+    pred_dir = _write_band_dir(tmp_path / "pred", offset=10.0, fermi=9.0, path_gap=0.0005)
+    dft_dir = _write_band_dir(tmp_path / "dft", offset=0.0, fermi=0.0, path_gap=2.0)
+
+    band_comparison = _compare_with_dft_band_structure(
+        predicted_band_dir=pred_dir,
+        dft_band_dir=dft_dir,
+        out_dir=tmp_path / "compare",
+        predicted_classification={
+            "electronic_type": "semiconductor",
+            "refined_band_gap_eV": 2.0,
+            "vbm_refined_band_energy_eV": 9.0,
+            "cbm_refined_band_energy_eV": 11.0,
+        },
+        dft_classification={
+            "electronic_type": "semiconductor",
+            "refined_band_gap_eV": 2.0,
+            "vbm_refined_band_energy_eV": -1.0,
+            "cbm_refined_band_energy_eV": 1.0,
+        },
+    )
+
+    metrics = band_comparison["metrics"]
+    assert metrics["predicted_alignment_mode"] == "midgap"
+    assert metrics["predicted_alignment_source"] == "refined_classification"
+    assert metrics["predicted_band_gap_source"] == "refined"
+    assert metrics["predicted_path_band_gap"] == 0.0005
+    assert metrics["predicted_refined_band_gap"] == 2.0
+    assert metrics["comparison_window_mode"] == "dft_frontier_window"
+    assert np.isclose(metrics["absolute_error_mae"], 0.0)
+
 
 def test_plot_band_lines_only_labels_once_and_preserves_linestyle() -> None:
     import matplotlib
@@ -336,9 +629,8 @@ def test_compute_band_comparison_limits_ignores_high_energy_outlier() -> None:
         "occ_band_count": 1,
     }
     lower, upper = _compute_band_comparison_limits(pred, dft)
-    assert lower < -4.0
-    assert upper > 4.0
-    assert upper < 10.0
+    assert np.isclose(lower, -3.0)
+    assert np.isclose(upper, 3.0)
 
 
 def test_rewrite_band_outputs_midgap_updates_band_files(tmp_path: Path) -> None:
@@ -396,3 +688,254 @@ def test_rewrite_band_outputs_midgap_updates_band_files(tmp_path: Path) -> None:
     plot_script = (band_dir / "plot_band.py").read_text(encoding="utf-8")
     assert "fermi_energy = 0.12500000 # eV" in plot_script
     assert (band_dir / "band.pdf").read_text(encoding="utf-8") == "0.12500000"
+
+
+def test_compare_with_dft_dos_uses_relative_fermi_grid(tmp_path: Path) -> None:
+    pred_dir = tmp_path / "pred" / "PDOS"
+    dft_dir = tmp_path / "dft" / "PDOS"
+    pred_dir.mkdir(parents=True)
+    dft_dir.mkdir(parents=True)
+    np.savetxt(pred_dir / "TDOS.dat", np.asarray([[-1.0, 1.0], [0.0, 2.0], [1.0, 3.0]], dtype=np.float64))
+    np.savetxt(dft_dir / "TDOS.dat", np.asarray([[-0.5, 1.5], [0.5, 2.5], [1.5, 3.5]], dtype=np.float64))
+
+    comparison = _compare_with_dft_dos(
+        predicted_pdos_dir=pred_dir,
+        dft_pdos_dir=dft_dir,
+        out_dir=tmp_path / "compare_dos",
+        predicted_fermi_energy=0.0,
+        dft_fermi_energy=0.5,
+    )
+
+    metrics = comparison["metrics"]
+    assert metrics["enabled"] is True
+    assert metrics["valid"] is True
+    assert metrics["energy_alignment"] == "relative_to_own_fermi"
+    assert metrics["energy_unit"] == "eV"
+    assert metrics["dos_unit"] == "states/eV/cell"
+    assert metrics["normalized_dos_mae_unit"] == "1/eV"
+    assert "integrated_dos_absolute_error" not in metrics
+    assert metrics["points"] == 3
+    assert np.isclose(metrics["dos_mae"], 0.5)
+    assert metrics["spectral_shape_similarity"] is not None
+    assert metrics["spectral_shape_similarity"] > 0.99
+    assert Path(comparison["json_path"]).exists()
+    assert Path(comparison["npz_path"]).exists()
+    assert Path(comparison["plot_path"]).exists()
+    with np.load(comparison["npz_path"]) as payload:
+        assert str(payload["tdos_unit"]) == "states/eV/cell"
+
+
+def test_compare_with_dft_dos_clips_to_dft_frontier_window(tmp_path: Path) -> None:
+    pred_dir = tmp_path / "pred" / "PDOS"
+    dft_dir = tmp_path / "dft" / "PDOS"
+    pred_dir.mkdir(parents=True)
+    dft_dir.mkdir(parents=True)
+    energy = np.arange(-5.0, 6.0, 1.0, dtype=np.float64)
+    np.savetxt(pred_dir / "TDOS.dat", np.column_stack([energy, np.abs(energy) + 1.0]))
+    np.savetxt(dft_dir / "TDOS.dat", np.column_stack([energy, np.abs(energy) + 2.0]))
+
+    comparison = _compare_with_dft_dos(
+        predicted_pdos_dir=pred_dir,
+        dft_pdos_dir=dft_dir,
+        out_dir=tmp_path / "compare_dos",
+        predicted_fermi_energy=0.0,
+        dft_fermi_energy=0.0,
+        dft_classification={
+            "enabled": True,
+            "electronic_type": "semiconductor",
+            "fermi_energy_eV": 0.0,
+            "vbm_refined_band_energy_eV": -1.0,
+            "cbm_refined_band_energy_eV": 1.0,
+        },
+    )
+
+    metrics = comparison["metrics"]
+    assert metrics["dos_window_policy"] == "dft_frontier_plus_margin"
+    assert metrics["dos_window_requested_lower_eV"] == -3.0
+    assert metrics["dos_window_requested_upper_eV"] == 3.0
+    assert metrics["energy_window_lower_eV"] == -3.0
+    assert metrics["energy_window_upper_eV"] == 3.0
+    assert metrics["points"] == 7
+    assert metrics["spectral_shape_similarity"] is not None
+    with np.load(comparison["npz_path"]) as payload:
+        assert payload["energy_eV"][0] == -3.0
+        assert payload["energy_eV"][-1] == 3.0
+
+
+def test_compare_with_dft_absorption_derives_from_dielectric_outputs(tmp_path: Path) -> None:
+    pred_dir = tmp_path / "pred" / "Optical_Conductivity"
+    dft_dir = tmp_path / "dft" / "Optical_Conductivity"
+    pred_dir.mkdir(parents=True)
+    dft_dir.mkdir(parents=True)
+    omega = np.asarray([0.0, 1.0, 2.0], dtype=np.float64)
+    real = np.zeros((3, 10), dtype=np.float64)
+    imag = np.zeros((3, 10), dtype=np.float64)
+    real[:, 0] = omega
+    imag[:, 0] = omega
+    real[:, 1:] = 4.0
+    imag[:, 1:] = 1.0
+    dft_real = real.copy()
+    dft_imag = imag.copy()
+    dft_imag[:, 1:] = 1.2
+    for directory, real_part, imag_part in ((pred_dir, real, imag), (dft_dir, dft_real, dft_imag)):
+        np.savetxt(directory / "dielectric_function_real_part.dat", real_part)
+        np.savetxt(directory / "dielectric_function_imag_part.dat", imag_part)
+
+    comparison = _compare_with_dft_absorption(
+        predicted_optical_dir=pred_dir,
+        dft_optical_dir=dft_dir,
+        out_dir=tmp_path / "compare_absorption",
+        dft_classification={"enabled": True, "electronic_type": "semiconductor", "band_gap_eV": 1.0},
+        predicted_classification={"enabled": True, "electronic_type": "semiconductor", "band_gap_eV": 0.9},
+    )
+
+    metrics = comparison["metrics"]
+    assert metrics["enabled"] is True
+    assert metrics["valid"] is True
+    assert metrics["omega_points"] == 3
+    assert metrics["absorption_mae_cm_inv"] > 0.0
+    assert metrics["normalized_absorption_mae"] > 0.0
+    assert metrics["normalized_absorption_mae_unit"] == "dimensionless"
+    assert metrics["spectral_shape_similarity"] is not None
+    assert Path(comparison["json_path"]).exists()
+    assert Path(comparison["npz_path"]).exists()
+    assert Path(comparison["plot_path"]).exists()
+
+
+def test_compare_with_dft_absorption_clips_to_dft_gap_plus_margin(tmp_path: Path) -> None:
+    pred_dir = tmp_path / "pred" / "Optical_Conductivity"
+    dft_dir = tmp_path / "dft" / "Optical_Conductivity"
+    pred_dir.mkdir(parents=True)
+    dft_dir.mkdir(parents=True)
+    omega = np.arange(0.0, 11.0, 1.0, dtype=np.float64)
+    real = np.zeros((omega.size, 10), dtype=np.float64)
+    imag = np.zeros((omega.size, 10), dtype=np.float64)
+    real[:, 0] = omega
+    imag[:, 0] = omega
+    real[:, 1:] = 4.0
+    imag[:, 1:] = 1.0
+    dft_real = real.copy()
+    dft_imag = imag.copy()
+    dft_imag[:, 1:] = 1.2
+    for directory, real_part, imag_part in ((pred_dir, real, imag), (dft_dir, dft_real, dft_imag)):
+        np.savetxt(directory / "dielectric_function_real_part.dat", real_part)
+        np.savetxt(directory / "dielectric_function_imag_part.dat", imag_part)
+
+    comparison = _compare_with_dft_absorption(
+        predicted_optical_dir=pred_dir,
+        dft_optical_dir=dft_dir,
+        out_dir=tmp_path / "compare_absorption",
+        dft_classification={
+            "enabled": True,
+            "electronic_type": "semiconductor",
+            "band_gap_eV": 1.0,
+            "band_gap_source": "refined",
+        },
+        predicted_classification={"enabled": True, "electronic_type": "semiconductor", "band_gap_eV": 0.9},
+    )
+
+    metrics = comparison["metrics"]
+    assert metrics["omega_window_upper_eV"] == 4.0
+    assert metrics["omega_points"] == 5
+    assert metrics["absorption_window_policy"] == "dft_gap_plus_margin"
+    assert metrics["absorption_window_gap_eV"] == 1.0
+    assert metrics["absorption_window_margin_eV"] == 3.0
+    with np.load(comparison["npz_path"]) as payload:
+        assert payload["omega_eV"][-1] == 4.0
+        assert payload["omega_eV"].shape == (5,)
+
+
+def test_compare_with_dft_absorption_skips_metallic_references(tmp_path: Path) -> None:
+    comparison = _compare_with_dft_absorption(
+        predicted_optical_dir=tmp_path / "missing_predicted_optical",
+        dft_optical_dir=tmp_path / "missing_dft_optical",
+        out_dir=tmp_path / "compare_absorption",
+        dft_classification={
+            "enabled": True,
+            "electronic_type": "metal",
+            "band_gap_eV": 0.0,
+            "source": "dft_band_preflight",
+        },
+        predicted_classification={
+            "enabled": True,
+            "electronic_type": "metal",
+            "band_gap_eV": 0.0,
+            "source": "predicted_band_preflight",
+        },
+    )
+
+    metrics = comparison["metrics"]
+    assert metrics["enabled"] is False
+    assert metrics["valid"] is False
+    assert metrics["status"] == "metallic_skipped"
+    assert metrics["dft_electronic_type"] == "metal"
+    assert comparison["npz_path"] is None
+    assert Path(comparison["json_path"]).exists()
+
+
+def test_compare_with_dft_absorption_skips_electronic_type_mismatch(tmp_path: Path) -> None:
+    comparison = _compare_with_dft_absorption(
+        predicted_optical_dir=tmp_path / "missing_predicted_optical",
+        dft_optical_dir=tmp_path / "missing_dft_optical",
+        out_dir=tmp_path / "compare_absorption",
+        dft_classification={
+            "enabled": True,
+            "electronic_type": "semiconductor",
+            "band_gap_eV": 0.8,
+            "source": "dft_band_preflight",
+        },
+        predicted_classification={
+            "enabled": True,
+            "electronic_type": "metal",
+            "band_gap_eV": 0.0,
+            "source": "predicted_band_preflight",
+        },
+    )
+
+    metrics = comparison["metrics"]
+    assert metrics["enabled"] is False
+    assert metrics["status"] == "electronic_type_mismatch_skipped"
+    assert metrics["electronic_type_mismatch"] is True
+    assert metrics["dft_electronic_type"] == "semiconductor"
+    assert metrics["predicted_electronic_type"] == "metal"
+    assert comparison["npz_path"] is None
+
+
+def test_compare_with_dft_polarization_wraps_by_modulus(tmp_path: Path) -> None:
+    pred_dir = tmp_path / "pred" / "Polarization"
+    dft_dir = tmp_path / "dft" / "Polarization"
+    pred_dir.mkdir(parents=True)
+    dft_dir.mkdir(parents=True)
+    pred_text = "\n".join(
+        [
+            "The Ionic Phase      :        0.000000        0.000000        0.000000",
+            "The Electronic Phase :        0.000000        0.000000        0.000000",
+            "The calculated polarization direction is in a, P =        0.900000 (mod        1.000000) C/m^2.",
+            "The calculated polarization direction is in b, P =        0.100000 (mod        1.000000) C/m^2.",
+            "The calculated polarization direction is in c, P =        0.000000 (mod        1.000000) C/m^2.",
+        ]
+    )
+    dft_text = "\n".join(
+        [
+            "The Ionic Phase      :        0.000000        0.000000        0.000000",
+            "The Electronic Phase :        0.000000        0.000000        0.000000",
+            "The calculated polarization direction is in a, P =        0.100000 (mod        1.000000) C/m^2.",
+            "The calculated polarization direction is in b, P =        0.100000 (mod        1.000000) C/m^2.",
+            "The calculated polarization direction is in c, P =        0.000000 (mod        1.000000) C/m^2.",
+        ]
+    )
+    (pred_dir / "polarization.dat").write_text(pred_text + "\n", encoding="utf-8")
+    (dft_dir / "polarization.dat").write_text(dft_text + "\n", encoding="utf-8")
+
+    comparison = _compare_with_dft_polarization(
+        predicted_polarization_dir=pred_dir,
+        dft_polarization_dir=dft_dir,
+        out_dir=tmp_path / "compare_polarization",
+    )
+
+    metrics = comparison["metrics"]
+    assert metrics["enabled"] is True
+    assert metrics["valid"] is True
+    assert np.isclose(metrics["polarization_abs_error_C_m2_a"], 0.2)
+    assert np.isclose(metrics["polarization_vector_error_norm_C_m2"], 0.2)
+    assert Path(comparison["json_path"]).exists()

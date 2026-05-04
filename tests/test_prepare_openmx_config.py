@@ -77,7 +77,8 @@ def test_build_prepare_config_reads_explicit_openmx_ncpus(tmp_path: Path) -> Non
     assert cfg.openmx_ncpus == 12
 
 def test_generate_graph_data_openmx_passes_read_openmx_path(tmp_path: Path, monkeypatch) -> None:
-    scf_dir = tmp_path / "openmx"
+    workdir = tmp_path / "workdir"
+    scf_dir = workdir / "openmx"
     scf_dir.mkdir(parents=True, exist_ok=True)
     (scf_dir / "openmxDTA.dat").write_text("", encoding="utf-8")
     (scf_dir / "overlap.scfout").write_text("", encoding="utf-8")
@@ -93,12 +94,15 @@ def test_generate_graph_data_openmx_passes_read_openmx_path(tmp_path: Path, monk
         openmx_read_openmx_path=read_openmx_path,
     )
     case = CaseInput(case_id="si", source_path=tmp_path)
-    workdir = tmp_path / "workdir"
     captured: dict[str, object] = {}
 
     def fake_run(cmd: list[str], cwd: str | None = None, capture_output: bool = True, text: bool = True):
         captured["cmd"] = list(cmd)
         captured["cwd"] = cwd
+        runtime_dir = Path(str(cwd))
+        assert runtime_dir != scf_dir
+        assert (runtime_dir / "openmxDTA.dat").exists()
+        assert (runtime_dir / "overlap.scfout").exists()
         graph_out = workdir / "graph" / "graph_data.npz"
         graph_out.parent.mkdir(parents=True, exist_ok=True)
         graph_out.write_bytes(b"npz")
@@ -110,13 +114,63 @@ def test_generate_graph_data_openmx_passes_read_openmx_path(tmp_path: Path, monk
 
     assert graph_out == workdir / "graph" / "graph_data.npz"
     assert graph_out.exists()
-    assert captured["cwd"] == str(scf_dir)
     assert "--read_openmx_path" in captured["cmd"]
     idx = captured["cmd"].index("--read_openmx_path")
     assert captured["cmd"][idx + 1] == str(read_openmx_path)
     assert "--system_name" in captured["cmd"]
     system_idx = captured["cmd"].index("--system_name")
     assert captured["cmd"][system_idx + 1] == "SystemName"
+
+
+def test_generate_graph_data_openmx_reuses_case_openmx_directory_metadata(tmp_path: Path, monkeypatch) -> None:
+    source_scf_dir = tmp_path / "dataset" / "material_a" / "POSCAR_200K_1"
+    source_scf_dir.mkdir(parents=True, exist_ok=True)
+    (source_scf_dir / "openmx.dat").write_text("dat\n", encoding="utf-8")
+    (source_scf_dir / "overlap.scfout").write_text("overlap\n", encoding="utf-8")
+    (source_scf_dir / "SystemName.scfout").write_text("scf\n", encoding="utf-8")
+    (source_scf_dir / "POSCAR").write_text("POSCAR\n", encoding="utf-8")
+
+    cfg = PrepareConfig(
+        openmx_nao_max=26,
+        openmx_module=None,
+        openmx_scf_max_iter=1,
+    )
+    case = CaseInput(
+        case_id="material_a__POSCAR_200K_1",
+        source_path=source_scf_dir,
+        structure_path=source_scf_dir / "POSCAR",
+        openmx_scf_dir=source_scf_dir,
+        openmx_dat_file="openmx.dat",
+        openmx_system_name="SystemName",
+        input_source="openmx_dft",
+    )
+    workdir = tmp_path / "workdir"
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd: list[str], cwd: str | None = None, capture_output: bool = True, text: bool = True):
+        captured["cmd"] = list(cmd)
+        captured["cwd"] = cwd
+        runtime_dir = Path(str(cwd))
+        assert runtime_dir != source_scf_dir
+        assert (runtime_dir / "openmx.dat").read_text(encoding="utf-8") == "dat\n"
+        assert (runtime_dir / "overlap.scfout").exists()
+        assert (runtime_dir / "SystemName.scfout").exists()
+        (runtime_dir / "temporal_12345.input").write_text("temporary\n", encoding="utf-8")
+        graph_out = workdir / "graph" / "graph_data.npz"
+        graph_out.parent.mkdir(parents=True, exist_ok=True)
+        graph_out.write_bytes(b"npz")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("hambench.runner.prepare.subprocess.run", fake_run)
+
+    graph_out = _generate_graph_data_openmx(case, workdir, cfg)
+
+    assert graph_out == workdir / "graph" / "graph_data.npz"
+    assert "--dat_file_name" in captured["cmd"]
+    dat_idx = captured["cmd"].index("--dat_file_name")
+    assert captured["cmd"][dat_idx + 1] == "openmx.dat"
+    assert not (source_scf_dir / "temporal_12345.input").exists()
+    assert not (workdir / "openmx" / "temporal_12345.input").exists()
 
 
 def test_generate_openmx_input_passes_data_path(tmp_path: Path, monkeypatch) -> None:
@@ -202,3 +256,55 @@ def test_prepare_case_regenerates_graph_even_if_output_exists(tmp_path: Path, mo
     assert prepared.case.graph_data_path == graph_path.resolve()
     assert "graph_data generated via openmx" in prepared.notes
     assert np.asarray(prepared.raw_graph["z"]).tolist() == [14]
+
+
+def test_prepare_case_notes_reused_existing_openmx_outputs(tmp_path: Path, monkeypatch) -> None:
+    scf_dir = tmp_path / "dataset" / "material_a" / "POSCAR_200K_1"
+    scf_dir.mkdir(parents=True, exist_ok=True)
+    (scf_dir / "POSCAR").write_text("POSCAR\n", encoding="utf-8")
+    (scf_dir / "openmx.dat").write_text("dat\n", encoding="utf-8")
+    (scf_dir / "overlap.scfout").write_text("overlap\n", encoding="utf-8")
+    (scf_dir / "SystemName.scfout").write_text("scf\n", encoding="utf-8")
+
+    workdir = tmp_path / "workdir"
+    graph_path = workdir / "graph" / "graph_data.npz"
+    nao_max = 26
+    block_dim = nao_max * nao_max
+    onsite_overlap = np.eye(nao_max, dtype=np.float32).reshape(1, block_dim)
+    overlap = np.concatenate([onsite_overlap, np.zeros((1, block_dim), dtype=np.float32)], axis=0)
+
+    def fake_generate(*args, **kwargs):
+        graph_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            graph_path,
+            z=np.array([14], dtype=np.int64),
+            pos=np.array([[0.0, 0.0, 0.0]], dtype=np.float32),
+            edge_index=np.array([[0], [0]], dtype=np.int64),
+            cell=np.eye(3, dtype=np.float32),
+            cell_shift=np.array([[0, 0, 0]], dtype=np.int64),
+            nbr_shift=np.array([[0.0, 0.0, 0.0]], dtype=np.float32),
+            inv_edge_idx=np.array([0], dtype=np.int64),
+            overlap=overlap,
+            Son=onsite_overlap,
+            Soff=np.zeros((1, block_dim), dtype=np.float32),
+            R=np.zeros((3, 2, block_dim), dtype=np.float32),
+        )
+        return graph_path
+
+    monkeypatch.setattr("hambench.runner.prepare._try_generate_graph_data", fake_generate)
+
+    prepared = prepare_case(
+        CaseInput(
+            case_id="material_a__POSCAR_200K_1",
+            source_path=scf_dir,
+            structure_path=scf_dir / "POSCAR",
+            openmx_scf_dir=scf_dir,
+            openmx_dat_file="openmx.dat",
+            openmx_system_name="SystemName",
+            input_source="openmx_dft",
+        ),
+        workdir=workdir,
+        config=PrepareConfig(openmx_nao_max=26, openmx_scf_dir=scf_dir, openmx_scf_max_iter=1),
+    )
+
+    assert "graph_data generated via openmx using existing openmx outputs" in prepared.notes

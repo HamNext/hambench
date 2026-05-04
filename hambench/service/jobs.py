@@ -27,6 +27,10 @@ logger = logging.getLogger(__name__)
 
 
 TERMINAL_STAGE_STATES = {"success", "failed", "interrupted"}
+MISSING_RESULT_GRACE_SECONDS = 15.0
+MISSING_RESULT_ERROR = "slurm job completed without writing result.json"
+MISSING_SLURM_STATE_GRACE_SECONDS = 60.0
+MISSING_SLURM_STATE_ERROR = "slurm job disappeared before writing result.json"
 
 
 @dataclass
@@ -150,10 +154,39 @@ class StageJobManager:
         if record is None:
             raise KeyError(job_id)
         self._refresh_job(record)
-        result_path = Path(record.result_path)
-        if not result_path.exists():
-            return None
-        return json.loads(result_path.read_text(encoding="utf-8"))
+        return _read_result_payload(Path(record.result_path))
+
+    def refresh_jobs(self, job_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Refresh many jobs with one batched Slurm query where possible."""
+        records: list[StageJobRecord] = []
+        seen: set[str] = set()
+        with self._lock:
+            for raw_job_id in job_ids:
+                job_id = str(raw_job_id or "").strip()
+                if not job_id or job_id in seen:
+                    continue
+                seen.add(job_id)
+                record = self._load_job_from_disk(job_id) or self._jobs.get(job_id)
+                if record is not None:
+                    records.append(record)
+
+        slurm_to_record: dict[str, StageJobRecord] = {}
+        for record in records:
+            if self._refresh_job_from_result(record):
+                continue
+            if record.slurm_job_id is None or record.state in TERMINAL_STAGE_STATES:
+                continue
+            slurm_to_record[str(record.slurm_job_id)] = record
+
+        if slurm_to_record:
+            states = query_slurm_states(list(slurm_to_record.keys()))
+            for slurm_job_id, raw_state in states.items():
+                record = slurm_to_record.get(str(slurm_job_id))
+                if record is None:
+                    continue
+                self._apply_slurm_state(record, raw_state)
+
+        return {record.job_id: record.to_dict() for record in records}
 
     def get_artifacts(self, job_id: str) -> list[str]:
         result = self.get_result(job_id)
@@ -243,21 +276,7 @@ class StageJobManager:
             self._write_record(record)
 
     def _refresh_job(self, record: StageJobRecord) -> None:
-        result_path = Path(record.result_path)
-        if result_path.exists():
-            payload = json.loads(result_path.read_text(encoding="utf-8"))
-            with self._lock:
-                if payload.get("status") == "success":
-                    record.state = "success"
-                    record.summary = _summarize_result(payload)
-                elif payload.get("status") == "failed":
-                    record.state = "failed"
-                    record.error = payload.get("error")
-                    record.traceback = payload.get("traceback")
-                if record.state in TERMINAL_STAGE_STATES and record.finished_at is None:
-                    record.finished_at = _now_iso()
-                record.updated_at = _now_iso()
-                self._write_record(record)
+        if self._refresh_job_from_result(record):
             return
 
         if record.slurm_job_id is None or record.state in TERMINAL_STAGE_STATES:
@@ -266,24 +285,71 @@ class StageJobManager:
         states = query_slurm_states([record.slurm_job_id])
         raw_state = states.get(record.slurm_job_id)
         if raw_state is None:
+            self._apply_missing_slurm_state(record)
             return
 
+        self._apply_slurm_state(record, raw_state)
+
+    def _refresh_job_from_result(self, record: StageJobRecord) -> bool:
+        payload = _read_result_payload(Path(record.result_path))
+        if payload is None:
+            return False
+        with self._lock:
+            if payload.get("status") == "success":
+                record.state = "success"
+                record.error = None
+                record.traceback = None
+                record.summary = _summarize_result(payload)
+            elif payload.get("status") == "failed":
+                record.state = "failed"
+                record.error = payload.get("error")
+                record.traceback = payload.get("traceback")
+            if record.state in TERMINAL_STAGE_STATES and record.finished_at is None:
+                record.finished_at = _now_iso()
+            record.updated_at = _now_iso()
+            self._write_record(record)
+        return True
+
+    def _apply_slurm_state(self, record: StageJobRecord, raw_state: str) -> None:
         with self._lock:
             record.slurm_state = raw_state
             if is_terminal_state(raw_state):
-                record.finished_at = _now_iso()
                 if is_success_state(raw_state):
-                    record.state = "failed"
-                    record.error = "slurm job completed without writing result.json"
+                    now_iso = _now_iso()
+                    record.finished_at = record.finished_at or now_iso
+                    if _seconds_since_iso(record.finished_at) < MISSING_RESULT_GRACE_SECONDS:
+                        record.state = "running" if record.started_at else "submitted"
+                        record.error = None
+                    else:
+                        record.state = "failed"
+                        record.error = MISSING_RESULT_ERROR
                 else:
+                    record.finished_at = _now_iso()
                     record.state = "failed"
                     record.error = f"slurm job ended with state={raw_state}"
             elif "RUNNING" in raw_state:
                 record.state = "running"
                 record.started_at = record.started_at or _now_iso()
+                record.finished_at = None
+                record.error = None
             else:
                 record.state = "submitted"
+                record.finished_at = None
+                record.error = None
             record.updated_at = _now_iso()
+            self._write_record(record)
+
+    def _apply_missing_slurm_state(self, record: StageJobRecord) -> None:
+        with self._lock:
+            age_seconds = _seconds_since_iso(record.updated_at or record.created_at)
+            if age_seconds < MISSING_SLURM_STATE_GRACE_SECONDS:
+                return
+            now_iso = _now_iso()
+            record.slurm_state = record.slurm_state or "UNKNOWN"
+            record.finished_at = record.finished_at or now_iso
+            record.state = "failed"
+            record.error = MISSING_SLURM_STATE_ERROR
+            record.updated_at = now_iso
             self._write_record(record)
 
     def _write_slurm_script(
@@ -463,6 +529,26 @@ def _summarize_result(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _seconds_since_iso(value: str | None) -> float:
+    if not value:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return 0.0
+    return max((datetime.now() - dt).total_seconds(), 0.0)
+
+
+def _read_result_payload(result_path: Path) -> dict[str, Any] | None:
+    if not result_path.exists():
+        return None
+    try:
+        return json.loads(result_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        logger.debug("stage result not ready yet: %s", result_path)
+        return None
 
 
 def _module_lines(value: Any) -> list[str]:

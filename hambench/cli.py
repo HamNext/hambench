@@ -9,6 +9,7 @@ HTTP orchestrator API, and renders status payloads in a more readable format.
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from .orchestrator.runtime import load_server_url, purge_runtime, start_runtime
 
 
 PUBLIC_COMMANDS = ("start", "stop", "resume", "submit", "status", "purge")
+DEFAULT_SUBMIT_TIMEOUT = float(os.environ.get("HAMBENCH_SUBMIT_TIMEOUT", "600.0"))
 
 
 def main() -> int:
@@ -97,7 +99,7 @@ def _submit_from_config(config_path: Path) -> int:
     try:
         response = requests.post(
             f"{load_server_url()}/v1/submit",
-            timeout=60.0,
+            timeout=DEFAULT_SUBMIT_TIMEOUT,
             **prepared.request_kwargs,
         )
     finally:

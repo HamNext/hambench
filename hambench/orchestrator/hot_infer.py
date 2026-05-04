@@ -46,6 +46,10 @@ class HotInferServiceRecord:
     server_info_path: str
     created_at: float
     updated_at: float
+    batch_wait_ms: int = 100
+    max_batch_cases: int = 0
+    max_batch_atoms: int = 4096
+    max_batch_edges: int = 131072
     module: str | None = None
     slurm_job_id: str | None = None
     slurm_state: str | None = None
@@ -90,7 +94,12 @@ class HotInferManager:
         idle_ttl_sec: float = 1800.0,
         max_startup_age_sec: float | None = None,
         request_timeout: float = 60.0,
+        status_timeout: float = 5.0,
         max_workers: int = 1,
+        batch_wait_ms: int = 100,
+        max_batch_cases: int = 0,
+        max_batch_atoms: int = 4096,
+        max_batch_edges: int = 131072,
         default_python_exec: str | None = None,
     ) -> None:
         self.state_dir = state_dir.resolve()
@@ -101,6 +110,7 @@ class HotInferManager:
         self.idle_ttl_sec = float(idle_ttl_sec)
         self.max_startup_age_sec = float(max_startup_age_sec if max_startup_age_sec is not None else startup_timeout)
         self.request_timeout = float(request_timeout)
+        self.status_timeout = max(1.0, float(status_timeout))
         if int(max_workers) != 1:
             logger.warning(
                 "hot infer manager forces single-worker services so one model stays pinned to one GPU; "
@@ -108,6 +118,10 @@ class HotInferManager:
                 max_workers,
             )
         self.max_workers = 1
+        self.batch_wait_ms = max(0, int(batch_wait_ms))
+        self.max_batch_cases = max(0, int(max_batch_cases))
+        self.max_batch_atoms = max(0, int(max_batch_atoms))
+        self.max_batch_edges = max(0, int(max_batch_edges))
         self.default_python_exec = str(default_python_exec or sys.executable)
         self.max_health_failures = 3
 
@@ -258,13 +272,13 @@ class HotInferManager:
         try:
             job_response = requests.get(
                 f"{refreshed.service_url}/v1/jobs/{predict_job_id}",
-                timeout=self.request_timeout,
+                timeout=min(self.status_timeout, self.request_timeout),
             )
             job_response.raise_for_status()
             job_payload = job_response.json()
             state = str(job_payload.get("state", "unknown")).strip().lower()
             result_payload = None
-            if state in {"success", "failed", "interrupted"}:
+            if state in {"success", "failed", "interrupted", "retry"}:
                 result_response = requests.get(
                     f"{refreshed.service_url}/v1/jobs/{predict_job_id}/result",
                     timeout=self.request_timeout,
@@ -459,6 +473,10 @@ class HotInferManager:
             module=str(module) if module not in (None, "") else None,
             max_workers=self.max_workers,
             bind_host=self.bind_host,
+            batch_wait_ms=self.batch_wait_ms,
+            max_batch_cases=self.max_batch_cases,
+            max_batch_atoms=self.max_batch_atoms,
+            max_batch_edges=self.max_batch_edges,
             job_dir=str(job_dir),
             script_path=str(script_path),
             stdout_path=str(stdout_path),
@@ -510,6 +528,14 @@ class HotInferManager:
                 shlex.quote(record.device),
                 "--max-workers",
                 str(record.max_workers),
+                "--batch-wait-ms",
+                str(record.batch_wait_ms),
+                "--max-batch-cases",
+                str(record.max_batch_cases),
+                "--max-batch-atoms",
+                str(record.max_batch_atoms),
+                "--max-batch-edges",
+                str(record.max_batch_edges),
                 "--preload-model",
                 shlex.quote(record.model_path),
             ]

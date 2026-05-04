@@ -95,6 +95,19 @@ def test_build_orchestrator_config_resolves_paths(tmp_path: Path) -> None:
     assert "postprocess_partition" not in cfg.default_parameters
 
 
+def test_default_hamkit_tasks_include_reported_physics(tmp_path: Path) -> None:
+    cfg = build_orchestrator_config({}, base_dir=tmp_path)
+
+    assert cfg.default_parameters["hamkit_tasks"] == [
+        "band",
+        "berry",
+        "pdos",
+        "optical_conductivity",
+        "polarization",
+        "effective_mass",
+    ]
+
+
 def test_reserve_best_partition_updates_idle_cpu_count() -> None:
     client = _FakeRedis()
     client.hset(
@@ -156,6 +169,8 @@ def test_scan_slurm_partition_inventory_classifies_cpu_and_gpu(monkeypatch) -> N
                 "NodeName=c1 CPUAlloc=0 CPUEfctv=16 CPUTot=16 Gres=(null) State=IDLE Partitions=chu CfgTRES=cpu=16 AllocTRES=\n"
                 "NodeName=o1 CPUAlloc=8 CPUEfctv=32 CPUTot=32 Gres=gpu:rtx4090:8 State=MIXED Partitions=8-4090 CfgTRES=cpu=32,gres/gpu=8 AllocTRES=cpu=8,gres/gpu=3\n"
             )
+        if command[:3] == ["squeue", "-h", "-o"]:
+            return _Result("")
         raise AssertionError(command)
 
     monkeypatch.setattr("hambench.cluster.partition.subprocess.run", fake_run)
@@ -181,6 +196,8 @@ def test_update_slurm_partition_status_cache(monkeypatch) -> None:
                 "NodeName=c1 CPUAlloc=0 CPUEfctv=16 CPUTot=16 Gres=(null) State=IDLE Partitions=chu CfgTRES=cpu=16 AllocTRES=\n"
                 "NodeName=q1 CPUAlloc=16 CPUEfctv=28 CPUTot=28 Gres=gpu:v100:4 State=MIXED Partitions=4v100 CfgTRES=cpu=28,gres/gpu=4 AllocTRES=cpu=16,gres/gpu=1\n"
             )
+        if command[:3] == ["squeue", "-h", "-o"]:
+            return _Result("")
         raise AssertionError(command)
 
     monkeypatch.setattr("hambench.cluster.partition.subprocess.run", fake_run)
@@ -192,7 +209,7 @@ def test_update_slurm_partition_status_cache(monkeypatch) -> None:
     assert cached["partition_type"] == GPU_PARTITION
 
 
-def test_require_available_raises_when_gpu_capacity_missing() -> None:
+def test_require_available_raises_when_gpu_capacity_missing(monkeypatch) -> None:
     client = _FakeRedis()
     client.hset(
         "slurm_partition_status",
@@ -209,6 +226,21 @@ def test_require_available_raises_when_gpu_capacity_missing() -> None:
         ),
     )
 
+    class _Result:
+        def __init__(self, stdout: str) -> None:
+            self.stdout = stdout
+
+    def fake_run(command, *args, **kwargs):
+        if command[:3] == ["scontrol", "show", "nodes"]:
+            return _Result(
+                "NodeName=c1 CPUAlloc=0 CPUEfctv=16 CPUTot=16 Gres=(null) State=IDLE Partitions=chu CfgTRES=cpu=16 AllocTRES=\n"
+            )
+        if command[:3] == ["squeue", "-h", "-o"]:
+            return _Result("")
+        raise AssertionError(command)
+
+    monkeypatch.setattr("hambench.cluster.partition.subprocess.run", fake_run)
+
     try:
         reserve_best_partition(
             client,
@@ -221,3 +253,81 @@ def test_require_available_raises_when_gpu_capacity_missing() -> None:
     except InsufficientSlurmResourcesError:
         return
     raise AssertionError("expected InsufficientSlurmResourcesError")
+
+
+def test_reserve_best_partition_refreshes_stale_cache_for_gpu_requests(monkeypatch) -> None:
+    client = _FakeRedis()
+    client.hset(
+        "slurm_partition_status",
+        "chu",
+        json.dumps(
+            {
+                "state": "aggregated",
+                "partition_type": CPU_PARTITION,
+                "idle_cpus": 64,
+                "total_cpus": 192,
+                "idle_gpus": 0,
+                "total_gpus": 0,
+            }
+        ),
+    )
+
+    class _Result:
+        def __init__(self, stdout: str) -> None:
+            self.stdout = stdout
+
+    def fake_run(command, *args, **kwargs):
+        if command[:3] == ["scontrol", "show", "nodes"]:
+            return _Result(
+                "NodeName=c1 CPUAlloc=0 CPUEfctv=16 CPUTot=16 Gres=(null) State=IDLE Partitions=chu CfgTRES=cpu=16 AllocTRES=\n"
+                "NodeName=o1 CPUAlloc=8 CPUEfctv=32 CPUTot=32 Gres=gpu:rtx4090:8 State=MIXED Partitions=8-4090 CfgTRES=cpu=32,gres/gpu=8 AllocTRES=cpu=8,gres/gpu=3\n"
+            )
+        if command[:3] == ["squeue", "-h", "-o"]:
+            return _Result("")
+        raise AssertionError(command)
+
+    monkeypatch.setattr("hambench.cluster.partition.subprocess.run", fake_run)
+
+    chosen = reserve_best_partition(
+        client,
+        ncpus=1,
+        gpus=1,
+        partition_type=GPU_PARTITION,
+        default_partition="8-4090",
+        require_available=True,
+    )
+
+    assert chosen == "8-4090"
+    cached = json.loads(client.hget("slurm_partition_status", "8-4090") or "{}")
+    assert cached["partition_type"] == GPU_PARTITION
+    assert cached["idle_gpus"] == 4
+
+
+def test_scan_slurm_partition_inventory_subtracts_pending_cpu_demand(monkeypatch) -> None:
+    class _Result:
+        def __init__(self, stdout: str) -> None:
+            self.stdout = stdout
+
+    def fake_run(command, *args, **kwargs):
+        if command[:3] == ["scontrol", "show", "nodes"]:
+            return _Result(
+                "NodeName=c1 CPUAlloc=4 CPUEfctv=16 CPUTot=16 Gres=(null) State=MIXED Partitions=chu CfgTRES=cpu=16 AllocTRES=cpu=4\n"
+                "NodeName=c2 CPUAlloc=0 CPUEfctv=16 CPUTot=16 Gres=(null) State=IDLE Partitions=chu CfgTRES=cpu=16 AllocTRES=\n"
+            )
+        if command[:3] == ["squeue", "-h", "-o"]:
+            return _Result(
+                "chu|hzshi|PENDING|6\n"
+                "chu|hzshi|RUNNING|8\n"
+                "chu|other|PENDING|100\n"
+                "chu|hzshi|PENDING|3\n"
+            )
+        raise AssertionError(command)
+
+    monkeypatch.setattr("hambench.cluster.partition._current_slurm_user", lambda: "hzshi")
+    monkeypatch.setattr("hambench.cluster.partition.subprocess.run", fake_run)
+
+    data = scan_slurm_partition_inventory()
+
+    assert data["chu"]["total_cpus"] == 32
+    assert data["chu"]["pending_cpus"] == 9
+    assert data["chu"]["idle_cpus"] == 19

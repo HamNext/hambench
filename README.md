@@ -5,7 +5,15 @@ HamBench 是 HamNext 的统一编排入口。当前公开有两类提交模式�
 - `predict`
 - `train`
 
-两类提交都必须从结构输入开始，统一走 OpenMX 前处理。
+两类提交都支持两种输入来源：
+
+- `input_source: structure`
+  - 用户提供结构文件或结构目录
+  - `prepare` 会自动生成 OpenMX 输入、运行 OpenMX、再生成标准 `graph_data.npz`
+- `input_source: openmx_dft`
+  - 用户提供已经完成 OpenMX DFT 的目录树
+  - 每个 case 目录必须直接包含 `POSCAR`、`openmx.dat`、`overlap.scfout` 和一个非 `overlap.scfout` 的 `*.scfout`
+  - `prepare` 会跳过 OpenMX 求解，只复用现成输出并生成标准 `graph_data.npz`
 
 ## Public CLI
 
@@ -70,7 +78,9 @@ python -m hambench purge
 
 ## Public Submit Schema
 
-公开提交配置接受下面 9 个 key：
+公开提交配置按 `input_source` 使用不同的严格白名单。
+
+`input_source: structure` 接受下面这些 key：
 
 ```yaml
 mode: predict_or_train
@@ -78,10 +88,23 @@ structures: /abs/path/to/POSCAR_or_structure_dir
 model: /abs/path/to/model.hamnet.pt
 nao_max: 14
 out: /abs/path/to/results_dir
+input_source: structure_or_openmx_dft
 supercell: [1, 1, 1]
 openmx_scf_max_iter: 100
 openmx_ncpus: 4
+prepare_ntasks: 4
 molecular_dynamics: false
+```
+
+`input_source: openmx_dft` 只接受最小配置：
+
+```yaml
+mode: predict_or_train
+structures: /abs/path/to/openmx_dft_dataset
+model: /abs/path/to/model.hamnet.pt
+nao_max: 14
+out: /abs/path/to/results_dir
+input_source: openmx_dft
 ```
 
 其中：
@@ -95,23 +118,38 @@ molecular_dynamics: false
   - `predict` 模式不能给 `nao_max`
   - `train` 模式必须在 `model` 和 `nao_max` 中二选一
 - 选填：
+  - `input_source`
   - `supercell`
   - `openmx_scf_max_iter`
   - `openmx_ncpus`
+  - `prepare_ntasks`
   - `molecular_dynamics`
 
 额外约束：
 
 - `mode` 只能是 `predict` 或 `train`
 - `structures` 指向单个结构文件，或包含多个结构 case 的目录
+- `input_source`
+  - 默认是 `structure`
+  - `openmx_dft` 表示 `structures` 指向共享文件系统上的现成 OpenMX DFT 数据目录，不再打包上传
 - `model` 必须是 `.hamnet.pt`
 - `supercell`
   - 只能是 YAML list，且必须恰好 3 个正整数，例如 `supercell: [2, 2, 2]`
   - 默认值是 `[1, 1, 1]`
   - 不接受字符串 `"2 2 2"`，也不接受 3x3 整数矩阵
+- `input_source: openmx_dft` 时：
+  - 不接受 `supercell`
+  - 不接受 `openmx_scf_max_iter`
+  - 不接受 `openmx_ncpus`
+  - 不接受 `prepare_ntasks`
+  - 不接受 `molecular_dynamics`
+  - 上述 key 即使写成默认值也会被拒绝
+  - `structures` 必须是目录树，不支持单个文件
+  - 当前按目录识别 case，不依赖 `task.json`
 - `train` 模式下：
   - `nao_max` 只支持 `14`、`19`、`26`
-  - `openmx_scf_max_iter` 必须大于 `0`
+  - `input_source: structure` 时，`openmx_scf_max_iter` 必须大于 `0`
+  - `input_source: openmx_dft` 时，不需要也不接受 `openmx_scf_max_iter`
 - 所有公开提交都从结构开始，不接受用户直接提交 `graph_data.npz`
 
 ## Config Examples
@@ -129,6 +167,26 @@ openmx_scf_max_iter: 100
 openmx_ncpus: 4
 molecular_dynamics: false
 ```
+
+### Predict From Existing OpenMX DFT Outputs
+
+当数据集已经完成 OpenMX DFT，并且每个 snapshot 目录中已经放好了 `POSCAR`、`openmx.dat`、`overlap.scfout` 与 `SystemName.scfout` 这类文件时，可以直接提交共享路径：
+
+```yaml
+mode: predict
+structures: /shared/path/to/testset
+model: /shared/path/to/model.hamnet.pt
+out: ./results/testset_predict
+
+input_source: openmx_dft
+```
+
+说明：
+
+- `structures` 必须是共享文件系统绝对路径，backend 直接读取，不会再打 tar 上传
+- `prepare` 仍然会执行，但只负责从现成 OpenMX 输出生成标准 `graph_data.npz`
+- `supercell`、`openmx_scf_max_iter`、`openmx_ncpus`、`prepare_ntasks`、`molecular_dynamics` 都不能出现在该模式配置中
+- case 识别基于目录内容，不依赖 `task.json`
 
 ### Fresh Train
 
@@ -179,7 +237,8 @@ structure
 
 说明：
 
-- HamBench 对外只接受结构输入
+- `input_source: structure` 时，HamBench 从结构出发，`prepare` 会负责 OpenMX 计算与图生成
+- `input_source: openmx_dft` 时，`prepare` 会跳过 OpenMX 求解，只把已有 DFT 输出转成标准 `graph_data.npz`
 - 如果设置了 `supercell`，会先把输入结构物化成扩胞后的有效结构
 - `prepare` 必须生成 `graph_data.npz`
 - `infer` 的模型输入来自 `prepare` 产物
@@ -204,6 +263,7 @@ structure(s)
 - 所有 case 的 `graph_data.npz` 会聚合成一个 LMDB
 - 然后启动一次 submission 级训练作业
 - 如果设置了 `supercell`，prepare 和训练数据聚合都基于扩胞后的结构
+- 如果 `input_source: openmx_dft`，fan-out prepare 会直接复用每个 case 目录中的 OpenMX 输出
 - `fresh train`
   - 使用 `nao_max` 创建新模型
 - `fine-tune`
@@ -215,7 +275,7 @@ structure(s)
 
 ## Single Structure vs Structure Directory
 
-如果 `structures` 指向单个结构文件：
+如果 `input_source: structure` 且 `structures` 指向单个结构文件：
 
 - `molecular_dynamics: false`
   - 先按 `supercell` 物化有效结构，然后进入统一主流程
@@ -223,11 +283,22 @@ structure(s)
   - 先按 `supercell` 物化有效结构，再做 MD 扩展
   - 每个 `温度 x snapshot` 组合都会成为一个独立 case workflow
 
-如果 `structures` 是目录：
+如果 `input_source: structure` 且 `structures` 是目录：
 
 - 目录内每个子目录 case，或直接放在目录下的结构文件，都会展开成独立 case workflow
 - 如果设置了 `supercell`，会对每个发现到的结构分别扩胞
 - 即使 `molecular_dynamics: true`，也不会再做 MD 扩展
+
+如果 `input_source: openmx_dft`：
+
+- `structures` 必须是目录
+- Hambench 会递归查找叶子 case 目录
+- 一个有效 case 目录必须同时包含：
+  - `POSCAR`
+  - `openmx.dat`
+  - `overlap.scfout`
+  - 恰好一个额外的 `*.scfout`
+- 每个有效 case 目录会直接展开成一个 workflow
 
 ## Supercell Semantics
 

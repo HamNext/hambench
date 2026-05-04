@@ -37,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
             ham_type=str(payload.get("ham_type") or "openmx"),
             tasks=[str(item) for item in (payload.get("tasks") or [])],
             model_id=str(payload.get("model_id") or "service-postprocess"),
+            task_options=dict(payload.get("task_options") or {}),
         )
         response = {
             "status": "success",
@@ -44,6 +45,15 @@ def main(argv: list[str] | None = None) -> int:
                 "outputs": {str(key): str(value) for key, value in result.outputs.items()},
                 "report_path": str(result.report_path.expanduser().resolve()),
                 "backend_used": str(result.backend_used),
+                "fermi_energy": result.fermi_energy,
+                "valence_band_maximum": result.valence_band_maximum,
+                "electron_num": result.electron_num,
+                "fermi_energy_path": (
+                    str(result.fermi_energy_path.expanduser().resolve())
+                    if result.fermi_energy_path is not None
+                    else None
+                ),
+                "diagnostics": result.diagnostics,
             },
         }
         result_path.write_text(json.dumps(response, indent=2, sort_keys=True), encoding="utf-8")

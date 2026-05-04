@@ -7,13 +7,15 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
+import traceback
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from celery.result import AsyncResult
-from flask import Flask, jsonify, request, url_for
+from flask import Flask, has_request_context, jsonify, request, url_for
 
 from ..api.submit_bundle import extract_submit_request
 from ..api.submit_schema import (
@@ -30,9 +32,8 @@ from ..md import (
     md_task_specs,
     sanitize_case_id,
 )
-from ..report.submission import ensure_submission_report
 from ..runner.pipeline import _reset_output_dir
-from ..runner.prepare import discover_cases, materialize_supercell_cases
+from ..runner.prepare import discover_cases, iter_openmx_dft_cases, materialize_supercell_cases
 from .config import load_orchestrator_config_from_env, set_active_config_path
 from .utils import find_free_port, write_server_info
 
@@ -40,6 +41,7 @@ from .utils import find_free_port, write_server_info
 logger = logging.getLogger(__name__)
 
 SUBMISSION_HASH = "workflow_submissions"
+SUBMISSION_EXPANSION_BATCH_SIZE = int(os.environ.get("HAMBENCH_SUBMISSION_EXPANSION_BATCH_SIZE", "100"))
 
 
 def create_orchestrator_app() -> Flask:
@@ -143,80 +145,28 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _submit_workflows(task_mod: Any, section: dict[str, Any]) -> dict[str, Any]:
-    """Expand one public submit request into per-case workflow tasks."""
+    """Create a submission and expand per-case workflow tasks asynchronously."""
     data = normalize_submit_config(section)
     structures = Path(str(data["structures"])).expanduser().resolve()
     if not structures.exists():
         raise ValueError(f"structures path not found: {structures}")
-    out_root = _prepare_submission_out_root(data)
-    cases_root = out_root / "cases"
-
-    discovered_cases = discover_cases(structures)
-    effective_cases = materialize_supercell_cases(
-        discovered_cases,
-        supercell=data.get("supercell"),
-        out_root=out_root,
-    )
-    md_meta = _build_md_submission_metadata(data, effective_cases)
-    cases = _expand_cases_for_md(effective_cases, data, md_meta=md_meta)
     submission_id = uuid.uuid4().hex[:12]
-    workflow_ids: list[str] = []
-    case_entries: list[dict[str, str]] = []
-    for case_info in cases:
-        case = case_info["case"]
-        md_spec = case_info.get("md_spec")
-        workflow_params = dict(data)
-        workflow_params.pop("structures", None)
-        workflow_params.pop("out", None)
-        workflow_params["submission_id"] = submission_id
-        workflow_params["case_id"] = case.case_id
-        workflow_params["molecular_dynamics"] = bool(md_meta.get("applied", False))
-        if md_spec is not None:
-            md_spec = dict(md_spec)
-            workflow_params["md_temperature"] = md_spec["temperature"]
-            workflow_params["md_temperature_index"] = md_spec["temperature_index"]
-            workflow_params["md_seed"] = md_spec["seed"]
-            workflow_params["md_temperature_label"] = md_spec["temperature_label"]
-            workflow_params["md_snapshot_index"] = md_spec["snapshot_index"]
-            workflow_params["md_snapshot_label"] = md_spec["snapshot_label"]
-            workflow_params["md_snapshot_count"] = md_spec["snapshot_count"]
-            workflow_params["md_output_dir"] = str((out_root / "md" / md_spec["temperature_label"]).resolve())
-        elif md_requested(data):
-            workflow_params["molecular_dynamics_requested"] = True
-            workflow_params["molecular_dynamics_skip_reason"] = str(md_meta.get("skipped_reason") or "")
-        if case.structure_path is not None:
-            workflow_params["structure_path"] = str(case.structure_path.resolve())
-        case_workdir = cases_root / case.case_id
-        workflow_params["output_dir"] = str(case_workdir)
-        primary_path = case.structure_path or case.source_path
-        task = task_mod.start_workflow.delay(
-            structure_file_path=str(primary_path.resolve()),
-            workflow_params=workflow_params,
-        )
-        workflow_ids.append(task.id)
-        case_entries.append(
-            {
-                "case_id": case.case_id,
-                "source_path": str(case.source_path.resolve()),
-                "workdir": str(case_workdir.resolve()),
-                "workflow_id": task.id,
-                **({"md_temperature": md_spec["temperature"]} if md_spec is not None else {}),
-                **({"md_temperature_label": md_spec["temperature_label"]} if md_spec is not None else {}),
-                **({"md_snapshot_index": md_spec["snapshot_index"]} if md_spec is not None else {}),
-                **({"md_snapshot_label": md_spec["snapshot_label"]} if md_spec is not None else {}),
-            }
-        )
-
+    md_meta = {
+        "requested": md_requested(data),
+        "applied": False,
+        "generated_cases": 0,
+    }
     submission = {
         "id": submission_id,
         "kind": "submission",
-        "state": "submitted",
+        "state": "expanding",
         "created_at": time.time(),
-        "workflow_ids": workflow_ids,
-        "cases": case_entries,
+        "updated_at": time.time(),
+        "workflow_ids": [],
+        "cases": [],
         "summary": {
-            "total": len(workflow_ids),
-            "queued": len(workflow_ids),
+            "total": 0,
+            "queued": 0,
             "running": 0,
             "success": 0,
             "failed": 0,
@@ -224,22 +174,37 @@ def _submit_workflows(task_mod: Any, section: dict[str, Any]) -> dict[str, Any]:
         },
         "config": dict(data),
         "molecular_dynamics": md_meta,
+        "expansion": {
+            "status": "queued",
+            "submitted": 0,
+            "started_at": None,
+            "updated_at": time.time(),
+            "batch_size": SUBMISSION_EXPANSION_BATCH_SIZE,
+        },
     }
     if str(data.get("mode", "predict")).strip().lower() == "train":
         submission["train"] = {
-            "status": "waiting_for_prepare",
+            "status": "expanding",
             "job_id": None,
             "updated_at": time.time(),
             "artifacts": {},
             "errors": [],
         }
     _persist_submission(task_mod, submission)
+    thread = threading.Thread(
+        target=_expand_submission_workflows,
+        args=(task_mod, submission_id, dict(data)),
+        name=f"hambench-expand-{submission_id}",
+        daemon=True,
+    )
+    thread.start()
     return {
         "status": "accepted",
         "kind": "submission",
         "id": submission_id,
-        "workflow_ids": workflow_ids,
-        "count": len(workflow_ids),
+        "state": "expanding",
+        "workflow_ids": [],
+        "count": 0,
         "status_url": url_for("get_public_status", item_id=submission_id, _external=True),
     }
 
@@ -255,6 +220,328 @@ def _prepare_submission_out_root(data: dict[str, Any]) -> Path:
         _reset_output_dir(out_root, protected_paths=protected_paths)
     out_root.mkdir(parents=True, exist_ok=True)
     return out_root
+
+
+def _expand_submission_workflows(task_mod: Any, submission_id: str, data: dict[str, Any]) -> None:
+    """Stream case discovery and workflow creation into an existing submission."""
+    started_at = time.time()
+    try:
+        _update_submission_expansion(
+            task_mod,
+            submission_id,
+            status="running",
+            submitted=0,
+            started_at=started_at,
+        )
+        out_root = _prepare_submission_out_root(data)
+        cases_root = out_root / "cases"
+        structures = Path(str(data["structures"])).expanduser().resolve()
+        input_source = str(data.get("input_source") or "structure").strip().lower()
+
+        md_meta: dict[str, Any]
+        if input_source == "openmx_dft":
+            md_meta = {
+                "requested": md_requested(data),
+                "applied": False,
+                "generated_cases": 0,
+            }
+            cases_iter: Iterable[dict[str, Any]] = (
+                {"case": case, "md_spec": None}
+                for case in iter_openmx_dft_cases(structures)
+            )
+        else:
+            discovered_cases = discover_cases(structures)
+            effective_cases = materialize_supercell_cases(
+                discovered_cases,
+                supercell=data.get("supercell"),
+                out_root=out_root,
+            )
+            md_meta = _build_md_submission_metadata(data, effective_cases)
+            cases_iter = _expand_cases_for_md(effective_cases, data, md_meta=md_meta)
+            _update_submission_expansion(task_mod, submission_id, status="running", molecular_dynamics=md_meta)
+
+        pending_workflow_ids: list[str] = []
+        pending_case_entries: list[dict[str, Any]] = []
+        submitted = 0
+        for case_info in cases_iter:
+            if _submission_expansion_stop_requested(task_mod, submission_id):
+                _update_submission_expansion(
+                    task_mod,
+                    submission_id,
+                    status="interrupted",
+                    submitted=submitted,
+                    completed_at=time.time(),
+                )
+                return
+            case = case_info["case"]
+            md_spec = case_info.get("md_spec")
+            workflow_id, case_entry = _submit_one_case_workflow(
+                task_mod=task_mod,
+                submission_id=submission_id,
+                data=data,
+                md_meta=md_meta,
+                case=case,
+                md_spec=md_spec,
+                cases_root=cases_root,
+                out_root=out_root,
+            )
+            submitted += 1
+            pending_workflow_ids.append(workflow_id)
+            pending_case_entries.append(case_entry)
+            if len(pending_workflow_ids) >= max(1, SUBMISSION_EXPANSION_BATCH_SIZE):
+                if input_source == "openmx_dft":
+                    md_meta["generated_cases"] = submitted
+                _append_submission_workflows(
+                    task_mod,
+                    submission_id,
+                    workflow_ids=pending_workflow_ids,
+                    case_entries=pending_case_entries,
+                    submitted=submitted,
+                    molecular_dynamics=md_meta,
+                )
+                pending_workflow_ids = []
+                pending_case_entries = []
+
+        if pending_workflow_ids:
+            if input_source == "openmx_dft":
+                md_meta["generated_cases"] = submitted
+            _append_submission_workflows(
+                task_mod,
+                submission_id,
+                workflow_ids=pending_workflow_ids,
+                case_entries=pending_case_entries,
+                submitted=submitted,
+                molecular_dynamics=md_meta,
+            )
+
+        if submitted <= 0:
+            raise ValueError(f"no valid cases found under: {structures}")
+        if input_source == "openmx_dft":
+            md_meta["generated_cases"] = submitted
+        _finish_submission_expansion(
+            task_mod,
+            submission_id,
+            submitted=submitted,
+            molecular_dynamics=md_meta,
+        )
+        logger.info("submission expansion completed | submission_id=%s | cases=%d", submission_id, submitted)
+    except Exception as exc:
+        logger.exception("submission expansion failed | submission_id=%s", submission_id)
+        _fail_submission_expansion(
+            task_mod,
+            submission_id,
+            error=str(exc),
+            traceback_text=traceback.format_exc(),
+        )
+
+
+def _submit_one_case_workflow(
+    *,
+    task_mod: Any,
+    submission_id: str,
+    data: dict[str, Any],
+    md_meta: dict[str, Any],
+    case: Any,
+    md_spec: dict[str, Any] | None,
+    cases_root: Path,
+    out_root: Path,
+) -> tuple[str, dict[str, Any]]:
+    workflow_params = dict(data)
+    workflow_params.pop("structures", None)
+    workflow_params.pop("out", None)
+    workflow_params["submission_id"] = submission_id
+    workflow_params["case_id"] = case.case_id
+    workflow_params["molecular_dynamics"] = bool(md_meta.get("applied", False))
+    if md_spec is not None:
+        md_spec = dict(md_spec)
+        workflow_params["md_temperature"] = md_spec["temperature"]
+        workflow_params["md_temperature_index"] = md_spec["temperature_index"]
+        workflow_params["md_seed"] = md_spec["seed"]
+        workflow_params["md_temperature_label"] = md_spec["temperature_label"]
+        workflow_params["md_snapshot_index"] = md_spec["snapshot_index"]
+        workflow_params["md_snapshot_label"] = md_spec["snapshot_label"]
+        workflow_params["md_snapshot_count"] = md_spec["snapshot_count"]
+        workflow_params["md_output_dir"] = str((out_root / "md" / md_spec["temperature_label"]).resolve())
+    elif md_requested(data):
+        workflow_params["molecular_dynamics_requested"] = True
+        workflow_params["molecular_dynamics_skip_reason"] = str(md_meta.get("skipped_reason") or "")
+    if case.structure_path is not None:
+        workflow_params["structure_path"] = str(case.structure_path.resolve())
+    if case.openmx_scf_dir is not None:
+        workflow_params["openmx_scf_dir"] = str(case.openmx_scf_dir.resolve())
+    if case.openmx_dat_file not in (None, ""):
+        workflow_params["openmx_dat_file"] = str(case.openmx_dat_file)
+    if case.openmx_system_name not in (None, ""):
+        workflow_params["openmx_system_name"] = str(case.openmx_system_name)
+    case_workdir = cases_root / case.case_id
+    workflow_params["output_dir"] = str(case_workdir)
+    primary_path = case.structure_path or case.source_path
+    workflow_id = str(uuid.uuid4())
+    if hasattr(task_mod, "create_workflow_snapshot"):
+        task_mod.create_workflow_snapshot(
+            task_id=workflow_id,
+            structure_file_path=str(primary_path.resolve()),
+            workflow_params=workflow_params,
+        )
+    else:
+        async_result = task_mod.start_workflow.delay(
+            structure_file_path=str(primary_path.resolve()),
+            workflow_params=workflow_params,
+        )
+        workflow_id = str(async_result.id)
+    case_entry = {
+        "case_id": case.case_id,
+        "source_path": str(case.source_path.resolve()),
+        "workdir": str(case_workdir.resolve()),
+        "workflow_id": workflow_id,
+        **({"md_temperature": md_spec["temperature"]} if md_spec is not None else {}),
+        **({"md_temperature_label": md_spec["temperature_label"]} if md_spec is not None else {}),
+        **({"md_snapshot_index": md_spec["snapshot_index"]} if md_spec is not None else {}),
+        **({"md_snapshot_label": md_spec["snapshot_label"]} if md_spec is not None else {}),
+    }
+    return workflow_id, case_entry
+
+
+def _append_submission_workflows(
+    task_mod: Any,
+    submission_id: str,
+    *,
+    workflow_ids: list[str],
+    case_entries: list[dict[str, Any]],
+    submitted: int,
+    molecular_dynamics: dict[str, Any],
+) -> None:
+    submission = _submission_payload(task_mod, submission_id)
+    if submission is None:
+        return
+    submission.setdefault("workflow_ids", []).extend(workflow_ids)
+    submission.setdefault("cases", []).extend(case_entries)
+    submission["updated_at"] = time.time()
+    submission["state"] = "expanding"
+    submission["molecular_dynamics"] = dict(molecular_dynamics)
+    summary = dict(submission.get("summary") or {})
+    summary["total"] = len(submission.get("workflow_ids", []))
+    summary["queued"] = max(int(summary.get("queued", 0) or 0), summary["total"])
+    summary.setdefault("running", 0)
+    summary.setdefault("success", 0)
+    summary.setdefault("failed", 0)
+    summary.setdefault("interrupted", 0)
+    submission["summary"] = summary
+    expansion = dict(submission.get("expansion") or {})
+    expansion.update({"status": "running", "submitted": submitted, "updated_at": time.time()})
+    submission["expansion"] = expansion
+    _persist_submission(task_mod, submission)
+
+
+def _update_submission_expansion(
+    task_mod: Any,
+    submission_id: str,
+    *,
+    status: str,
+    submitted: int | None = None,
+    started_at: float | None = None,
+    completed_at: float | None = None,
+    molecular_dynamics: dict[str, Any] | None = None,
+) -> None:
+    submission = _submission_payload(task_mod, submission_id)
+    if submission is None:
+        return
+    expansion = dict(submission.get("expansion") or {})
+    expansion["status"] = status
+    if submitted is not None:
+        expansion["submitted"] = int(submitted)
+    if started_at is not None:
+        expansion["started_at"] = float(started_at)
+    if completed_at is not None:
+        expansion["completed_at"] = float(completed_at)
+    expansion["updated_at"] = time.time()
+    submission["expansion"] = expansion
+    submission["updated_at"] = time.time()
+    if status in {"queued", "running"}:
+        submission["state"] = "expanding"
+    elif status == "interrupted":
+        submission["state"] = "interrupted"
+    if molecular_dynamics is not None:
+        submission["molecular_dynamics"] = dict(molecular_dynamics)
+    _persist_submission(task_mod, submission)
+
+
+def _finish_submission_expansion(
+    task_mod: Any,
+    submission_id: str,
+    *,
+    submitted: int,
+    molecular_dynamics: dict[str, Any],
+) -> None:
+    submission = _submission_payload(task_mod, submission_id)
+    if submission is None:
+        return
+    submission["state"] = "submitted"
+    submission["updated_at"] = time.time()
+    submission["molecular_dynamics"] = dict(molecular_dynamics)
+    expansion = dict(submission.get("expansion") or {})
+    expansion.update({"status": "completed", "submitted": submitted, "updated_at": time.time(), "completed_at": time.time()})
+    submission["expansion"] = expansion
+    summary = dict(submission.get("summary") or {})
+    summary["total"] = len(submission.get("workflow_ids", []))
+    summary["queued"] = max(int(summary.get("queued", 0) or 0), summary["total"])
+    summary.setdefault("running", 0)
+    summary.setdefault("success", 0)
+    summary.setdefault("failed", 0)
+    summary.setdefault("interrupted", 0)
+    submission["summary"] = summary
+    if _submission_mode(submission) == "train":
+        train = dict(submission.get("train") or {})
+        if str(train.get("status", "")).strip().lower() == "expanding":
+            train["status"] = "waiting_for_prepare"
+            train["updated_at"] = time.time()
+        submission["train"] = train
+    _persist_submission(task_mod, submission)
+
+
+def _fail_submission_expansion(
+    task_mod: Any,
+    submission_id: str,
+    *,
+    error: str,
+    traceback_text: str,
+) -> None:
+    submission = _submission_payload(task_mod, submission_id)
+    if submission is None:
+        return
+    submission["state"] = "failed"
+    submission["updated_at"] = time.time()
+    submission.setdefault("errors", []).append(
+        {"stage": "0/4: expand", "message": error, "traceback": traceback_text}
+    )
+    expansion = dict(submission.get("expansion") or {})
+    expansion.update(
+        {
+            "status": "failed",
+            "error": error,
+            "traceback": traceback_text,
+            "updated_at": time.time(),
+            "completed_at": time.time(),
+        }
+    )
+    submission["expansion"] = expansion
+    if _submission_mode(submission) == "train":
+        train = dict(submission.get("train") or {})
+        train["status"] = "failed"
+        train["updated_at"] = time.time()
+        train.setdefault("errors", []).append({"stage": "0/2: expand", "message": error})
+        submission["train"] = train
+    _persist_submission(task_mod, submission)
+
+
+def _submission_expansion_stop_requested(task_mod: Any, submission_id: str) -> bool:
+    submission = _submission_payload(task_mod, submission_id)
+    if submission is None:
+        return True
+    expansion = submission.get("expansion")
+    if not isinstance(expansion, dict):
+        return False
+    return bool(expansion.get("stop_requested"))
 
 
 def _build_md_submission_metadata(data: dict[str, Any], cases: list[Any]) -> dict[str, Any]:
@@ -321,20 +608,46 @@ def _submission_status(task_mod: Any, submission_id: str) -> dict[str, Any] | No
             return None
         raw = json.dumps(payload)
     submission = json.loads(raw)
+    include_workflows = True
+    if has_request_context():
+        include_workflows = (
+            str(request.args.get("include_workflows", "")).strip().lower()
+            in {"1", "true", "yes", "full"}
+        )
     workflows = []
     public_workflows = []
-    counts = {"queued": 0, "running": 0, "success": 0, "failed": 0, "interrupted": 0}
-    for workflow_id in submission.get("workflow_ids", []):
-        status = _workflow_status(task_mod, workflow_id, allow_missing=True)
-        if status is None:
-            continue
-        workflows.append(status)
-        public_workflows.append(_public_workflow_status_payload(status))
-        counts[_workflow_public_state(status)] += 1
+    stored_summary = dict(submission.get("summary") or {})
+    counts = {
+        "queued": int(stored_summary.get("queued", 0) or 0),
+        "running": int(stored_summary.get("running", 0) or 0),
+        "success": int(stored_summary.get("success", 0) or 0),
+        "failed": int(stored_summary.get("failed", 0) or 0),
+        "interrupted": int(stored_summary.get("interrupted", 0) or 0),
+    }
+    if include_workflows:
+        counts = {"queued": 0, "running": 0, "success": 0, "failed": 0, "interrupted": 0}
+        for workflow_id in submission.get("workflow_ids", []):
+            status = _workflow_status(task_mod, workflow_id, allow_missing=True)
+            if status is None:
+                counts["queued"] += 1
+                continue
+            workflows.append(status)
+            public_workflows.append(_public_workflow_status_payload(status))
+            counts[_workflow_public_state(status)] += 1
 
-    total = len(submission.get("workflow_ids", []))
+    total = int(stored_summary.get("total", 0) or len(submission.get("workflow_ids", [])))
     mode = _submission_mode(submission)
-    if mode == "train":
+    expansion = submission.get("expansion")
+    expansion_status = (
+        str(expansion.get("status", "")).strip().lower()
+        if isinstance(expansion, dict)
+        else ""
+    )
+    if expansion_status == "failed":
+        public_state = "failed"
+    elif expansion_status in {"queued", "running"}:
+        public_state = "expanding"
+    elif mode == "train":
         train = dict(submission.get("train") or {})
         train_status = str(train.get("status", "waiting_for_prepare")).strip().lower()
         if train_status == "failed" or counts["failed"] > 0:
@@ -375,20 +688,16 @@ def _submission_status(task_mod: Any, submission_id: str) -> dict[str, Any] | No
 
     submission["state"] = public_state
     submission["summary"] = {"total": total, **counts}
-    submission["workflows"] = public_workflows
-    try:
-        report_paths = ensure_submission_report(submission, workflows=workflows)
-    except Exception as exc:
-        logger.warning("submission report generation failed | submission_id=%s | error=%s", submission_id, exc)
-    else:
-        if report_paths is not None:
-            submission["report_json"] = str(report_paths[0])
-            submission["report_md"] = str(report_paths[1])
-
+    if include_workflows:
+        submission["workflows"] = public_workflows
+    if expansion_status in {"queued", "running"}:
+        return submission
     stored_submission = dict(submission)
     stored_submission.pop("workflows", None)
     _persist_submission(task_mod, stored_submission)
-    return submission
+    public_submission = dict(submission)
+    public_submission.pop("terminal_workflow_states", None)
+    return public_submission
 
 
 def _workflow_status(task_mod: Any, task_id: str, *, allow_missing: bool) -> dict[str, Any] | None:
@@ -525,6 +834,12 @@ def _control_workflows(task_mod: Any, item_id: str, *, action: str) -> dict[str,
         workflow_ids = [str(item) for item in submission.get("workflow_ids", [])]
         submission_ids = {str(submission.get("id") or item_id)}
         kind = "submission"
+        expansion = submission.get("expansion")
+        if action == "stop" and isinstance(expansion, dict) and str(expansion.get("status", "")).strip().lower() in {"queued", "running"}:
+            expansion["stop_requested"] = True
+            expansion["updated_at"] = time.time()
+            submission["expansion"] = expansion
+            _persist_submission(task_mod, submission)
     else:
         workflow = _workflow_status(task_mod, item_id, allow_missing=True)
         if workflow is None:
@@ -585,7 +900,7 @@ def _active_submission_statuses(task_mod: Any) -> list[dict[str, Any]]:
         running = int(summary.get("running", 0) or 0)
         queued = int(summary.get("queued", 0) or 0)
         state = str(submission.get("state", "")).strip().lower()
-        if running <= 0 and queued <= 0 and state not in {"running", "queued", "interrupted", "partial_interrupted"}:
+        if running <= 0 and queued <= 0 and state not in {"expanding", "running", "queued", "interrupted", "partial_interrupted"}:
             continue
 
         config = submission.get("config")

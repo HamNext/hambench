@@ -50,3 +50,30 @@ def test_submit_bundle_uploads_and_rewrites_structures_path(tmp_path: Path) -> N
         assert (extracted_structures / "POSCAR").read_text(encoding="utf-8") == "Si\n"
     finally:
         prepared.close()
+
+
+def test_openmx_dft_submit_request_uses_json_without_upload_bundle(tmp_path: Path) -> None:
+    dataset_root = tmp_path / "testset"
+    dataset_root.mkdir()
+
+    prepared = prepare_submit_request(
+        {
+            "structures": str(dataset_root),
+            "model": str(tmp_path / "model.hamnet.pt"),
+            "out": str(tmp_path / "out"),
+            "input_source": "openmx_dft",
+        }
+    )
+    try:
+        assert prepared.request_kwargs == {
+            "json": {
+                "config": {
+                    "structures": str(dataset_root),
+                    "model": str(tmp_path / "model.hamnet.pt"),
+                    "out": str(tmp_path / "out"),
+                    "input_source": "openmx_dft",
+                }
+            }
+        }
+    finally:
+        prepared.close()

@@ -10,12 +10,14 @@ import json
 import logging
 import math
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import numpy as np
 
@@ -28,6 +30,7 @@ ANGSTROM_TO_BOHR = 1.8897259886
 STRUCTURE_FILE_NAMES = {"POSCAR", "STRU"}
 STRUCTURE_SUFFIXES = {".cif", ".stru", ".vasp", ".xsf", ".xyz"}
 GENERATED_GRAPH_RELATIVE_PATH = Path("graph") / "graph_data.npz"
+OPENMX_DFT_REQUIRED_FILES = ("POSCAR", "openmx.dat", "overlap.scfout")
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +59,10 @@ class CaseInput:
     source_path: Path
     structure_path: Path | None = None
     graph_data_path: Path | None = None
+    openmx_scf_dir: Path | None = None
+    openmx_dat_file: str | None = None
+    openmx_system_name: str | None = None
+    input_source: str = "structure"
 
 
 @dataclass
@@ -121,6 +128,35 @@ def discover_cases(structures: Path) -> list[CaseInput]:
     raise ValueError(f"no supported cases found under: {structures}")
 
 
+def discover_openmx_dft_cases(structures: Path) -> list[CaseInput]:
+    """Discover case directories that already contain reusable OpenMX outputs."""
+    cases = list(iter_openmx_dft_cases(structures))
+    if cases:
+        return cases
+    raise ValueError(f"no valid openmx_dft cases found under: {structures.resolve()}")
+
+
+def iter_openmx_dft_cases(structures: Path) -> Iterator[CaseInput]:
+    """Yield reusable OpenMX DFT case directories without materializing the full tree."""
+    structures = structures.resolve()
+    if not structures.exists():
+        raise FileNotFoundError(f"structures path not found: {structures}")
+    if structures.is_file():
+        raise ValueError(f"openmx_dft input requires a directory tree, got file: {structures}")
+
+    seen: dict[str, int] = {}
+    for dirpath, dirnames, filenames in os.walk(structures):
+        dirnames.sort()
+        if not _looks_like_openmx_dft_case_files(filenames):
+            continue
+        path = Path(dirpath).resolve()
+        root = structures.parent if path == structures else structures
+        yield _dedupe_one_case_id(
+            _build_openmx_dft_case_from_filenames(path, root=root, filenames=filenames),
+            seen,
+        )
+
+
 def materialize_supercell_cases(
     cases: Sequence[CaseInput],
     *,
@@ -155,6 +191,7 @@ def prepare_case(
             "HamNext now requires structure-based OpenMX preprocessing."
         )
 
+    reused_existing_openmx = _case_reuses_existing_openmx_outputs(case=case, config=config)
     logger.info("%s | prepare_backend=openmx | generating_graph_data", case.case_id)
     generated = _try_generate_graph_data(case, workdir, config)
     if generated is not None:
@@ -163,8 +200,15 @@ def prepare_case(
             source_path=case.source_path,
             structure_path=case.structure_path,
             graph_data_path=generated,
+            openmx_scf_dir=case.openmx_scf_dir,
+            openmx_dat_file=case.openmx_dat_file,
+            openmx_system_name=case.openmx_system_name,
+            input_source=case.input_source,
         )
-        notes.append("graph_data generated via openmx")
+        if reused_existing_openmx:
+            notes.append("graph_data generated via openmx using existing openmx outputs")
+        else:
+            notes.append("graph_data generated via openmx")
         logger.info("%s | graph_data_path=%s", case.case_id, generated)
 
     if case.graph_data_path is None:
@@ -252,9 +296,13 @@ def _canonicalize_graph_for_hamnet(graph: dict[str, Any], *, config: PrepareConf
     else:
         canonical["nao_max"] = int(canonical["nao_max"])
 
-    _canonicalize_prepare_overlap_and_r(canonical, nao_max=int(canonical["nao_max"]))
-
     canonical["ham_type"] = str(canonical.get("ham_type") or config.ham_type)
+    _canonicalize_prepare_overlap_and_r(
+        canonical,
+        nao_max=int(canonical["nao_max"]),
+        ham_type=str(canonical["ham_type"]),
+    )
+
     units = canonical.get("units")
     canonical["units"] = dict(units) if isinstance(units, dict) else dict(config.units)
     canonical["schema_version"] = str(
@@ -296,7 +344,7 @@ def _canonicalize_graph_for_hamnet(graph: dict[str, Any], *, config: PrepareConf
     return canonical
 
 
-def _canonicalize_prepare_overlap_and_r(graph: dict[str, Any], *, nao_max: int) -> None:
+def _canonicalize_prepare_overlap_and_r(graph: dict[str, Any], *, nao_max: int, ham_type: str) -> None:
     z = np.asarray(graph.get("z"))
     edge_index = np.asarray(graph.get("edge_index"))
     if z.ndim != 1:
@@ -311,6 +359,12 @@ def _canonicalize_prepare_overlap_and_r(graph: dict[str, Any], *, nao_max: int) 
     block_dim = int(nao_max * nao_max)
 
     overlap = _require_prepare_overlap(graph, rows=num_nodes + num_edges, block_dim=block_dim)
+    _validate_prepare_onsite_overlap(
+        overlap,
+        z=z,
+        nao_max=nao_max,
+        ham_type=ham_type,
+    )
     graph["overlap"] = overlap
     graph["Son"] = overlap[:num_nodes]
     graph["Soff"] = overlap[num_nodes:]
@@ -342,6 +396,82 @@ def _require_prepare_overlap(
             f"got {list(arr.shape)}"
         )
     return arr
+
+
+def _validate_prepare_onsite_overlap(
+    overlap: np.ndarray,
+    *,
+    z: np.ndarray,
+    nao_max: int,
+    ham_type: str,
+    invalid_eps: float = 1.0e-8,
+    diag_absdev_tol: float = 2.0e-1,
+) -> None:
+    """Reject graph data whose real onsite overlap diagonal is unusable."""
+    mats = np.asarray(overlap, dtype=np.float32).reshape(overlap.shape[0], nao_max, nao_max)
+    z_arr = np.asarray(z, dtype=np.int64).reshape(-1)
+    basis_def = _get_prepare_basis_def(nao_max=nao_max, ham_type=ham_type)
+
+    for atom_index, atom_z_raw in enumerate(z_arr):
+        atom_z = int(atom_z_raw)
+        diag = np.diagonal(mats[atom_index], axis1=0, axis2=1).astype(np.float64, copy=False)
+        if basis_def is None:
+            active_diag = diag[np.isfinite(diag) & (np.abs(diag) > float(invalid_eps))]
+            if active_diag.size == 0:
+                raise ValueError(
+                    "prepared graph_data has invalid onsite overlap diagonal: "
+                    f"atom {atom_index} (Z={atom_z}) has no non-padding diagonal entries"
+                )
+            continue
+
+        if atom_z not in basis_def:
+            raise ValueError(
+                "prepared graph_data onsite overlap validation failed: "
+                f"no basis definition for Z={atom_z}, nao_max={nao_max}, ham_type={ham_type}"
+            )
+        active_orbitals = np.asarray(basis_def[atom_z], dtype=np.int64).reshape(-1)
+        if active_orbitals.size == 0:
+            raise ValueError(
+                "prepared graph_data onsite overlap validation failed: "
+                f"empty basis definition for Z={atom_z}, nao_max={nao_max}, ham_type={ham_type}"
+            )
+        if np.any((active_orbitals < 0) | (active_orbitals >= int(nao_max))):
+            raise ValueError(
+                "prepared graph_data onsite overlap validation failed: "
+                f"basis indices out of range for Z={atom_z}, nao_max={nao_max}"
+            )
+
+        active_diag = diag[active_orbitals]
+        absdev = np.abs(active_diag - 1.0)
+        invalid = (
+            ~np.isfinite(active_diag)
+            | (active_diag <= float(invalid_eps))
+            | (absdev > float(diag_absdev_tol))
+        )
+        if np.any(invalid):
+            finite = active_diag[np.isfinite(active_diag)]
+            if finite.size:
+                diag_range = f"min={float(np.min(finite)):.6g}, max={float(np.max(finite)):.6g}"
+                max_absdev = float(np.max(np.abs(finite - 1.0)))
+            else:
+                diag_range = "all values are non-finite"
+                max_absdev = float("nan")
+            raise ValueError(
+                "prepared graph_data has invalid onsite overlap diagonal: "
+                f"atom {atom_index} (Z={atom_z}) has {int(np.count_nonzero(invalid))}/"
+                f"{int(active_diag.size)} invalid active entries "
+                f"({diag_range}, max|diag-1|={max_absdev:.6g}). "
+                "This usually means read_openmx/prepare used a bad overlap source."
+            )
+
+
+def _get_prepare_basis_def(*, nao_max: int, ham_type: str) -> dict[int, np.ndarray] | None:
+    try:
+        from hamkit.postprocess import basis
+
+        return basis.get_basis_def(int(nao_max), ham_type=str(ham_type or "openmx"))
+    except NotImplementedError:
+        return None
 
 
 def _require_prepare_r_matrix(
@@ -445,20 +575,25 @@ def _dedupe_case_ids(cases: list[CaseInput]) -> list[CaseInput]:
     seen: dict[str, int] = {}
     out: list[CaseInput] = []
     for case in cases:
-        idx = seen.get(case.case_id, 0)
-        seen[case.case_id] = idx + 1
-        if idx == 0:
-            out.append(case)
-            continue
-        out.append(
-            CaseInput(
-                case_id=f"{case.case_id}_{idx}",
-                source_path=case.source_path,
-                structure_path=case.structure_path,
-                graph_data_path=case.graph_data_path,
-            )
-        )
+        out.append(_dedupe_one_case_id(case, seen))
     return out
+
+
+def _dedupe_one_case_id(case: CaseInput, seen: dict[str, int]) -> CaseInput:
+    idx = seen.get(case.case_id, 0)
+    seen[case.case_id] = idx + 1
+    if idx == 0:
+        return case
+    return CaseInput(
+        case_id=f"{case.case_id}_{idx}",
+        source_path=case.source_path,
+        structure_path=case.structure_path,
+        graph_data_path=case.graph_data_path,
+        openmx_scf_dir=case.openmx_scf_dir,
+        openmx_dat_file=case.openmx_dat_file,
+        openmx_system_name=case.openmx_system_name,
+        input_source=case.input_source,
+    )
 
 
 def _sanitize_case_id(name: str) -> str:
@@ -506,6 +641,7 @@ def _materialize_supercell_case(
         source_path=case.source_path,
         structure_path=out_path,
         graph_data_path=None,
+        input_source=case.input_source,
     )
 
 
@@ -525,77 +661,185 @@ def _generate_graph_data_openmx(case: CaseInput, workdir: Path, config: PrepareC
     if not script.exists():
         raise FileNotFoundError(f"openmx graph_data_gen.py not found: {script}")
 
-    scf_dir = config.openmx_scf_dir or (workdir / "openmx")
-    scf_dir.mkdir(parents=True, exist_ok=True)
-    logger.info("%s | openmx | scf_dir=%s", case.case_id, scf_dir)
-    dat_file = config.openmx_dat_file
-    if dat_file is None:
-        dat_candidates = sorted(scf_dir.glob("*.dat"))
-        if dat_candidates:
-            dat_file = dat_candidates[0].name
-        else:
-            dat_file = "openmxDTA.dat"
-
-    dat_path = scf_dir / dat_file
-    if not dat_path.exists():
-        if case.structure_path is None:
-            raise FileNotFoundError(
-                "openmx requires a structure file to generate .dat inputs"
-            )
-        logger.info("%s | openmx | generating_dat=%s", case.case_id, dat_path)
-        _generate_openmx_input_from_structure(case.structure_path, dat_path, config)
-
-    logger.info(
-        "%s | openmx | ensuring_outputs | scf=%s | max_iter=%d",
-        case.case_id,
-        _openmx_requires_scf(config),
-        int(_effective_openmx_scf_max_iter(config)),
+    configured_source_scf_dir = config.openmx_scf_dir or case.openmx_scf_dir
+    source_scf_dir = (
+        configured_source_scf_dir.expanduser().resolve()
+        if configured_source_scf_dir is not None
+        else None
     )
-    _ensure_openmx_outputs(case=case, scf_dir=scf_dir, dat_path=dat_path, config=config)
-    expected_scfout = _expected_openmx_reference_path(scf_dir, config)
-    logger.info("%s | openmx | openmx_done | reference=%s", case.case_id, expected_scfout)
+    if source_scf_dir is not None:
+        source_scf_dir.mkdir(parents=True, exist_ok=True)
+        logger.info("%s | openmx | source_scf_dir=%s", case.case_id, source_scf_dir)
 
-    graph_out = workdir / GENERATED_GRAPH_RELATIVE_PATH
-    graph_out.parent.mkdir(parents=True, exist_ok=True)
-    system_name = config.openmx_system_name or "SystemName"
+    with tempfile.TemporaryDirectory(prefix=f"hambench_openmx_{case.case_id}_") as tmpdir:
+        runtime_root = Path(tmpdir).resolve()
+        effective_source_scf_dir = source_scf_dir or (runtime_root / "openmx_source")
+        effective_source_scf_dir.mkdir(parents=True, exist_ok=True)
+        dat_file = config.openmx_dat_file or case.openmx_dat_file
+        if dat_file is None:
+            dat_candidates = sorted(effective_source_scf_dir.glob("*.dat"))
+            if dat_candidates:
+                dat_file = dat_candidates[0].name
+            else:
+                dat_file = "openmxDTA.dat"
 
-    logger.info("%s | openmx | running_graph_data_gen", case.case_id)
-    cmd = [
-        sys.executable,
-        str(script),
-        "--graph_data_save_path",
-        str(graph_out),
-        "--scf_path",
-        str(scf_dir),
-        "--dat_file_name",
-        dat_file,
-        "--nao_max",
-        str(config.openmx_nao_max),
-        "--soc_switch",
-        str(config.openmx_soc_switch),
-        "--system_name",
-        system_name,
-        "--ifscf",
-        str(_openmx_requires_scf(config)),
-    ]
-    if config.openmx_read_openmx_path is not None:
-        cmd.extend(["--read_openmx_path", str(config.openmx_read_openmx_path)])
-
-    if config.openmx_module:
-        proc = _run_openmx_python(cmd, cwd=scf_dir, config=config)
-    else:
-        proc = subprocess.run(cmd, cwd=str(scf_dir), capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            "openmx graph generation failed.\n"
-            f"cmd: {' '.join(cmd)}\n"
-            f"stdout:\n{proc.stdout}\n"
-            f"stderr:\n{proc.stderr}"
+        runtime_scf_dir = _prepare_openmx_runtime_scf_dir(
+            case=case,
+            workdir=runtime_root,
+            config=config,
+            source_scf_dir=effective_source_scf_dir,
+            dat_file=dat_file,
         )
-    if not graph_out.exists():
-        raise FileNotFoundError(f"generated graph_data not found: {graph_out}")
-    logger.info("%s | openmx | graph_done | graph=%s", case.case_id, graph_out)
-    return graph_out
+        logger.info("%s | openmx | runtime_scf_dir=%s", case.case_id, runtime_scf_dir)
+
+        dat_path = runtime_scf_dir / dat_file
+        if not dat_path.exists():
+            if case.structure_path is None:
+                raise FileNotFoundError(
+                    "openmx requires a structure file to generate .dat inputs"
+                )
+            logger.info("%s | openmx | generating_dat=%s", case.case_id, dat_path)
+            _generate_openmx_input_from_structure(case.structure_path, dat_path, config)
+
+        logger.info(
+            "%s | openmx | ensuring_outputs | scf=%s | max_iter=%d",
+            case.case_id,
+            _openmx_requires_scf(config),
+            int(_effective_openmx_scf_max_iter(config)),
+        )
+        _ensure_openmx_outputs(case=case, scf_dir=runtime_scf_dir, dat_path=dat_path, config=config)
+        expected_scfout = _expected_openmx_reference_path(runtime_scf_dir, config, case=case)
+        logger.info("%s | openmx | openmx_done | reference=%s", case.case_id, expected_scfout)
+
+        graph_out = workdir / GENERATED_GRAPH_RELATIVE_PATH
+        graph_out.parent.mkdir(parents=True, exist_ok=True)
+        system_name = _effective_openmx_system_name(case=case, config=config)
+
+        logger.info("%s | openmx | running_graph_data_gen", case.case_id)
+        cmd = [
+            sys.executable,
+            str(script),
+            "--graph_data_save_path",
+            str(graph_out),
+            "--scf_path",
+            str(runtime_scf_dir),
+            "--dat_file_name",
+            dat_file,
+            "--nao_max",
+            str(config.openmx_nao_max),
+            "--soc_switch",
+            str(config.openmx_soc_switch),
+            "--system_name",
+            system_name,
+            "--ifscf",
+            str(_openmx_requires_scf(config)),
+        ]
+        if config.openmx_read_openmx_path is not None:
+            cmd.extend(["--read_openmx_path", str(config.openmx_read_openmx_path)])
+
+        if config.openmx_module:
+            proc = _run_openmx_python(cmd, cwd=runtime_scf_dir, config=config)
+        else:
+            proc = subprocess.run(cmd, cwd=str(runtime_scf_dir), capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "openmx graph generation failed.\n"
+                f"cmd: {' '.join(cmd)}\n"
+                f"stdout:\n{proc.stdout}\n"
+                f"stderr:\n{proc.stderr}"
+            )
+        if not graph_out.exists():
+            raise FileNotFoundError(f"generated graph_data not found: {graph_out}")
+        preserved_dir = workdir / "openmx"
+        preserved_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(dat_path, preserved_dir / "openmx.dat")
+        logger.info("%s | openmx | graph_done | graph=%s", case.case_id, graph_out)
+        return graph_out
+
+
+def _looks_like_openmx_dft_case_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    try:
+        filenames = [item.name for item in path.iterdir() if item.is_file()]
+    except OSError:
+        return False
+    return _looks_like_openmx_dft_case_files(filenames)
+
+
+def _looks_like_openmx_dft_case_files(filenames: Sequence[str]) -> bool:
+    names = set(str(name) for name in filenames)
+    if any(required not in names for required in OPENMX_DFT_REQUIRED_FILES):
+        return False
+    non_overlap_scfouts = [
+        name for name in names
+        if name.endswith(".scfout") and name != "overlap.scfout"
+    ]
+    return len(non_overlap_scfouts) == 1
+
+
+def _build_openmx_dft_case(path: Path, *, root: Path) -> CaseInput:
+    path = path.resolve()
+    structure_path = (path / "POSCAR").resolve()
+    if not structure_path.exists():
+        raise FileNotFoundError(f"openmx_dft case missing POSCAR: {path}")
+    dat_path = (path / "openmx.dat").resolve()
+    if not dat_path.exists():
+        raise FileNotFoundError(f"openmx_dft case missing openmx.dat: {path}")
+    overlap_path = (path / "overlap.scfout").resolve()
+    if not overlap_path.exists():
+        raise FileNotFoundError(f"openmx_dft case missing overlap.scfout: {path}")
+
+    non_overlap_scfouts = sorted(item for item in path.glob("*.scfout") if item.name != "overlap.scfout")
+    if len(non_overlap_scfouts) != 1:
+        raise ValueError(
+            f"openmx_dft case must contain exactly one non-overlap .scfout file, got {len(non_overlap_scfouts)}: {path}"
+        )
+    system_name = non_overlap_scfouts[0].stem
+    relative_parts = path.relative_to(root).parts
+    case_id = _sanitize_case_id("__".join(relative_parts))
+    return CaseInput(
+        case_id=case_id,
+        source_path=path,
+        structure_path=structure_path,
+        openmx_scf_dir=path,
+        openmx_dat_file=dat_path.name,
+        openmx_system_name=system_name,
+        input_source="openmx_dft",
+    )
+
+
+def _build_openmx_dft_case_from_filenames(path: Path, *, root: Path, filenames: Sequence[str]) -> CaseInput:
+    path = path.resolve()
+    names = [str(name) for name in filenames]
+    non_overlap_scfouts = sorted(
+        name for name in names
+        if name.endswith(".scfout") and name != "overlap.scfout"
+    )
+    if len(non_overlap_scfouts) != 1:
+        raise ValueError(
+            f"openmx_dft case must contain exactly one non-overlap .scfout file, got {len(non_overlap_scfouts)}: {path}"
+        )
+    system_name = Path(non_overlap_scfouts[0]).stem
+    relative_parts = path.relative_to(root).parts
+    case_id = _sanitize_case_id("__".join(relative_parts))
+    return CaseInput(
+        case_id=case_id,
+        source_path=path,
+        structure_path=(path / "POSCAR").resolve(),
+        openmx_scf_dir=path,
+        openmx_dat_file="openmx.dat",
+        openmx_system_name=system_name,
+        input_source="openmx_dft",
+    )
+
+
+def _case_reuses_existing_openmx_outputs(*, case: CaseInput, config: PrepareConfig) -> bool:
+    scf_dir = config.openmx_scf_dir or case.openmx_scf_dir
+    if case.input_source != "openmx_dft" or scf_dir is None:
+        return False
+    outputs = _required_openmx_outputs(scf_dir, config, case=case)
+    return all(path.exists() for path in outputs.values())
 
 
 def _effective_openmx_scf_max_iter(config: PrepareConfig) -> int:
@@ -609,17 +853,28 @@ def _openmx_requires_scf(config: PrepareConfig) -> bool:
     return _effective_openmx_scf_max_iter(config) > 0
 
 
-def _expected_openmx_reference_path(scf_dir: Path, config: PrepareConfig) -> Path:
+def _effective_openmx_system_name(*, case: CaseInput | None = None, config: PrepareConfig | None = None) -> str:
+    configured = getattr(config, "openmx_system_name", None) if config is not None else None
+    case_name = getattr(case, "openmx_system_name", None) if case is not None else None
+    return str(configured or case_name or "SystemName")
+
+
+def _expected_openmx_reference_path(scf_dir: Path, config: PrepareConfig, *, case: CaseInput | None = None) -> Path:
     if _openmx_requires_scf(config):
-        name = config.openmx_system_name or "SystemName"
+        name = _effective_openmx_system_name(case=case, config=config)
         return scf_dir / f"{name}.scfout"
     return scf_dir / "overlap.scfout"
 
 
-def _required_openmx_outputs(scf_dir: Path, config: PrepareConfig) -> dict[str, Path]:
+def _required_openmx_outputs(
+    scf_dir: Path,
+    config: PrepareConfig,
+    *,
+    case: CaseInput | None = None,
+) -> dict[str, Path]:
     outputs = {"overlap": scf_dir / "overlap.scfout"}
     if _openmx_requires_scf(config):
-        name = config.openmx_system_name or "SystemName"
+        name = _effective_openmx_system_name(case=case, config=config)
         outputs["scf"] = scf_dir / f"{name}.scfout"
     return outputs
 
@@ -627,7 +882,7 @@ def _required_openmx_outputs(scf_dir: Path, config: PrepareConfig) -> dict[str, 
 def _ensure_openmx_outputs(*, case: CaseInput, scf_dir: Path, dat_path: Path, config: PrepareConfig) -> None:
     """Verify that mandatory OpenMX outputs exist before graph extraction starts."""
     requires_scf = _openmx_requires_scf(config)
-    outputs = _required_openmx_outputs(scf_dir, config)
+    outputs = _required_openmx_outputs(scf_dir, config, case=case)
     missing = {key: path for key, path in outputs.items() if not path.exists()}
     if not missing:
         return
@@ -635,7 +890,7 @@ def _ensure_openmx_outputs(*, case: CaseInput, scf_dir: Path, dat_path: Path, co
     modes_to_run = ["scf", "postprocess"] if requires_scf else ["postprocess"]
 
     for mode in modes_to_run:
-        target = _required_openmx_outputs(scf_dir, config)
+        target = _required_openmx_outputs(scf_dir, config, case=case)
         if mode == "scf" and target.get("scf", None) is not None and target["scf"].exists():
             continue
         if mode == "postprocess" and target["overlap"].exists():
@@ -648,10 +903,72 @@ def _ensure_openmx_outputs(*, case: CaseInput, scf_dir: Path, dat_path: Path, co
         )
         _run_openmx_mode(scf_dir=scf_dir, dat_path=dat_path, config=config, mode=mode)
 
-    missing_after = {key: path for key, path in _required_openmx_outputs(scf_dir, config).items() if not path.exists()}
+    missing_after = {
+        key: path
+        for key, path in _required_openmx_outputs(scf_dir, config, case=case).items()
+        if not path.exists()
+    }
     if missing_after:
         missing_text = ", ".join(f"{key}={path}" for key, path in missing_after.items())
         raise FileNotFoundError(f"openmx required outputs not found after automatic generation: {missing_text}")
+
+
+def _prepare_openmx_runtime_scf_dir(
+    *,
+    case: CaseInput,
+    workdir: Path,
+    config: PrepareConfig,
+    source_scf_dir: Path,
+    dat_file: str,
+) -> Path:
+    runtime_scf_dir = _resolve_openmx_runtime_scf_dir(source_scf_dir=source_scf_dir, workdir=workdir)
+    if runtime_scf_dir == source_scf_dir:
+        runtime_scf_dir.mkdir(parents=True, exist_ok=True)
+        return runtime_scf_dir
+
+    shutil.rmtree(runtime_scf_dir, ignore_errors=True)
+    runtime_scf_dir.mkdir(parents=True, exist_ok=True)
+
+    source_dat_path = source_scf_dir / dat_file
+    if source_dat_path.exists():
+        _materialize_openmx_runtime_file(source=source_dat_path, target=runtime_scf_dir / dat_file, copy=True)
+
+    for source_path in _required_openmx_outputs(source_scf_dir, config, case=case).values():
+        if source_path.exists():
+            _materialize_openmx_runtime_file(
+                source=source_path,
+                target=runtime_scf_dir / source_path.name,
+                copy=False,
+            )
+
+    return runtime_scf_dir
+
+
+def _resolve_openmx_runtime_scf_dir(*, source_scf_dir: Path, workdir: Path) -> Path:
+    source_scf_dir = source_scf_dir.expanduser().resolve()
+    workdir = workdir.expanduser().resolve()
+    try:
+        source_scf_dir.relative_to(workdir)
+    except ValueError:
+        return (workdir / "openmx").resolve()
+    return source_scf_dir
+
+
+def _materialize_openmx_runtime_file(*, source: Path, target: Path, copy: bool) -> None:
+    source = source.expanduser().resolve()
+    target = target.expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source == target:
+        return
+    if target.exists() or target.is_symlink():
+        target.unlink()
+    if copy:
+        shutil.copy2(source, target)
+        return
+    try:
+        target.symlink_to(source)
+    except OSError:
+        shutil.copy2(source, target)
 
 
 def _generate_openmx_input_from_structure(structure_path: Path, dat_path: Path, config: PrepareConfig) -> None:

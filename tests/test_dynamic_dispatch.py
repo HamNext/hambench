@@ -186,3 +186,156 @@ def test_dispatch_stage_is_resource_driven_without_fixed_cap(tmp_path: Path, mon
     assert result == "prepare: submitted=3 resource_blocked=2"
 
     sys.modules.pop("hambench.orchestrator.tasks", None)
+
+
+def test_submit_infer_job_reuses_ready_hot_service_without_new_gpu_reservation(tmp_path: Path, monkeypatch) -> None:
+    tasks = _import_tasks(tmp_path, monkeypatch)
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(tasks, "redis_client", fake_redis)
+
+    model_path = tmp_path / "model.hamnet.pt"
+    model_path.write_bytes(b"demo")
+    stored: list[tuple[str, dict[str, object]]] = []
+
+    monkeypatch.setattr(
+        tasks,
+        "_build_infer_payload",
+        lambda data: {
+            "model": str(model_path),
+            "output_dir": str(tmp_path / "infer"),
+        },
+    )
+    monkeypatch.setattr(tasks, "_should_use_hot_infer", lambda workflow_params: True)
+    monkeypatch.setattr(
+        tasks,
+        "_stage_slurm_options",
+        lambda workflow_params, *, stage, ncpus_hint: {
+            "partition": "auto",
+            "ntasks": 1,
+            "cpus_per_task": 1,
+            "gpus": 1,
+            "module": None,
+        },
+    )
+
+    def fail_resolve(*args, **kwargs):
+        raise tasks.InsufficientSlurmResourcesError("should not request a new gpu partition when a ready service exists")
+
+    monkeypatch.setattr(tasks, "_resolve_stage_execution", fail_resolve)
+
+    ready_service = {
+        "service_id": "svc-ready",
+        "partition": "8-4090",
+        "gpus": 1,
+        "cpus_per_task": 1,
+        "status": "ready",
+        "slurm_job_id": "12345",
+    }
+    monkeypatch.setattr(tasks, "_ensure_hot_infer_service", lambda *args, **kwargs: dict(ready_service))
+    monkeypatch.setattr(
+        tasks.hot_infer_manager,
+        "submit_predict",
+        lambda service, payload: {
+            "service": dict(service),
+            "job_id": "predict-123",
+            "state": "queued",
+        },
+    )
+    monkeypatch.setattr(tasks, "_register_running_job", lambda key, job_id: None)
+    monkeypatch.setattr(tasks, "_store_task", lambda queue, task_id, data: stored.append((queue, dict(data))))
+
+    data = {
+        "task_id": "task-1",
+        "status": "prepare_completed",
+        "workflow_params": {
+            "mode": "predict",
+            "model": str(model_path),
+        },
+        "results": {},
+        "artifacts": {},
+        "status_log": [],
+        "workdir": str(tmp_path / "case"),
+        "hot_infer_service": dict(ready_service),
+    }
+
+    submitted = tasks._submit_infer_job(
+        "task-1",
+        data,
+        tasks.QUEUE_INFER_WAITING,
+        tasks.QUEUE_INFER_WAITING,
+        tasks.RUNNING_INFER_JOBS,
+        False,
+    )
+
+    assert submitted is True
+    assert data["infer_job_id"] == "predict-123"
+    assert data["infer_job_backend"] == "hot_infer"
+    assert data["status"] == "submitted_to_infer"
+    assert stored and stored[-1][0] == tasks.QUEUE_INFER_WAITING
+
+    sys.modules.pop("hambench.orchestrator.tasks", None)
+
+
+def test_process_infer_retryable_cuda_oom_requeues_without_failure(tmp_path: Path, monkeypatch) -> None:
+    tasks = _import_tasks(tmp_path, monkeypatch)
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(tasks, "redis_client", fake_redis)
+
+    workdir = tmp_path / "case"
+    workdir.mkdir()
+    service = {
+        "service_id": "svc-oom",
+        "service_key": "key-oom",
+        "status": "ready",
+        "partition": "8-4090",
+        "gpus": 1,
+    }
+    data = {
+        "task_id": "task-oom",
+        "status": "submitted_to_infer",
+        "created_at": 1.0,
+        "updated_at": 1.0,
+        "workflow_params": {"mode": "predict"},
+        "workdir": str(workdir),
+        "results": {},
+        "artifacts": {},
+        "status_log": [],
+        "stage_jobs": {"infer": {"state": "running"}},
+        "infer_job_id": "hot-job-1",
+        "infer_job_backend": "hot_infer",
+        "hot_infer_service": dict(service),
+    }
+    fake_redis.hset(tasks.QUEUE_INFER_WAITING, "task-oom", json.dumps(data))
+    fake_redis.set(tasks.RUNNING_INFER_JOBS, "1")
+
+    monkeypatch.setattr(
+        tasks,
+        "_get_infer_job_status",
+        lambda payload: {
+            "state": "retry",
+            "service": dict(service),
+            "result": {
+                "status": "retry",
+                "retryable": True,
+                "reason": "cuda_oom_singleton_requeued",
+                "error": "CUDA out of memory",
+                "num_edges": 1024,
+            },
+        },
+    )
+
+    processed = tasks._process_infer_waiting_tasks()
+
+    assert processed == 1
+    assert fake_redis.get(tasks.RUNNING_INFER_JOBS) == "0"
+    assert not fake_redis.hexists(tasks.QUEUE_COMPLETED, "task-oom")
+    queued = json.loads(fake_redis.hget(tasks.QUEUE_INFER_WAITING, "task-oom"))
+    assert queued["status"] == "queued_for_infer"
+    assert "infer_job_id" not in queued
+    assert "infer_job_backend" not in queued
+    assert "infer" not in queued["stage_jobs"]
+    assert queued["infer_retry"]["count"] == 1
+    assert queued["infer_retry"]["last_result"]["status"] == "retry"
+    assert not (workdir / "status" / "FAILURE.json").exists()
+
+    sys.modules.pop("hambench.orchestrator.tasks", None)

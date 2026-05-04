@@ -54,6 +54,59 @@ def test_infer_gpu_stage_defaults_to_auto_partition_selection(tmp_path: Path) ->
     assert infer["cpus_per_task"] == 1
 
 
+def test_infer_stage_can_pin_partition(tmp_path: Path) -> None:
+    cfg = build_orchestrator_config({}, base_dir=tmp_path)
+    workflow_params = dict(cfg.default_parameters)
+    workflow_params["infer_partition"] = "8-4090"
+
+    infer = stage_slurm_options(workflow_params, stage="infer", ncpus_hint=1, default_slurm=cfg.default_slurm)
+    prepare = stage_slurm_options(workflow_params, stage="prepare", ncpus_hint=8, default_slurm=cfg.default_slurm)
+
+    assert infer["partition"] == "8-4090"
+    assert infer["gpus"] == 1
+    assert prepare["partition"] == "auto"
+
+
+def test_openmx_dft_prepare_stage_is_single_task(tmp_path: Path) -> None:
+    cfg = build_orchestrator_config({}, base_dir=tmp_path)
+    workflow_params = dict(cfg.default_parameters)
+    workflow_params.update(
+        {
+            "input_source": "openmx_dft",
+            "openmx_ncpus": 8,
+            "ncpus": 8,
+            "prepare_ntasks": 8,
+        }
+    )
+
+    prepare = stage_slurm_options(workflow_params, stage="prepare", ncpus_hint=8, default_slurm=cfg.default_slurm)
+
+    assert prepare["ntasks"] == 1
+    assert prepare["cpus_per_task"] == 1
+
+
+def test_postprocess_stage_is_single_task(tmp_path: Path) -> None:
+    cfg = build_orchestrator_config({}, base_dir=tmp_path)
+    workflow_params = dict(cfg.default_parameters)
+    workflow_params.update(
+        {
+            "ncpus": 8,
+            "postprocess_ncpus": 8,
+            "postprocess_ntasks": 1,
+        }
+    )
+
+    postprocess = stage_slurm_options(
+        workflow_params,
+        stage="postprocess",
+        ncpus_hint=8,
+        default_slurm=cfg.default_slurm,
+    )
+
+    assert postprocess["ntasks"] == 1
+    assert postprocess["cpus_per_task"] == 1
+
+
 def test_stage_modules_propagate_to_stage_options(tmp_path: Path) -> None:
     cfg = build_orchestrator_config({}, base_dir=tmp_path)
     workflow_params = dict(cfg.default_parameters)

@@ -4,7 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from hambench.runner.prepare import _load_pymatgen_structure_any, discover_cases, materialize_supercell_cases
+from hambench.runner.prepare import (
+    _load_pymatgen_structure_any,
+    discover_cases,
+    discover_openmx_dft_cases,
+    materialize_supercell_cases,
+)
 
 
 def test_discover_cases_with_structure_file(hamnet_demo_fixture: dict[str, Path]) -> None:
@@ -81,3 +86,35 @@ def test_materialize_supercell_cases_writes_expanded_poscar(tmp_path: Path) -> N
     structure = _load_pymatgen_structure_any(expanded.structure_path)
     assert len(structure) == 4
     assert structure.lattice.a == pytest.approx(10.86)
+
+
+def test_discover_openmx_dft_cases_finds_snapshot_directories(tmp_path: Path) -> None:
+    case_dir = tmp_path / "material_a" / "POSCAR_200K_1"
+    case_dir.mkdir(parents=True)
+    (case_dir / "POSCAR").write_text("POSCAR placeholder\n", encoding="utf-8")
+    (case_dir / "openmx.dat").write_text("dat\n", encoding="utf-8")
+    (case_dir / "overlap.scfout").write_text("overlap\n", encoding="utf-8")
+    (case_dir / "SystemName.scfout").write_text("scf\n", encoding="utf-8")
+
+    cases = discover_openmx_dft_cases(tmp_path)
+
+    assert len(cases) == 1
+    case = cases[0]
+    assert case.case_id == "material_a__POSCAR_200K_1"
+    assert case.source_path == case_dir.resolve()
+    assert case.structure_path == (case_dir / "POSCAR").resolve()
+    assert case.openmx_scf_dir == case_dir.resolve()
+    assert case.openmx_dat_file == "openmx.dat"
+    assert case.openmx_system_name == "SystemName"
+    assert case.input_source == "openmx_dft"
+
+
+def test_discover_openmx_dft_cases_rejects_missing_required_outputs(tmp_path: Path) -> None:
+    case_dir = tmp_path / "material_a" / "POSCAR_200K_1"
+    case_dir.mkdir(parents=True)
+    (case_dir / "POSCAR").write_text("POSCAR placeholder\n", encoding="utf-8")
+    (case_dir / "openmx.dat").write_text("dat\n", encoding="utf-8")
+    (case_dir / "overlap.scfout").write_text("overlap\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="no valid openmx_dft cases found"):
+        discover_openmx_dft_cases(tmp_path)

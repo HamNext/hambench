@@ -100,3 +100,65 @@ def test_stage_job_slurm_script_loads_module(tmp_path: Path) -> None:
     assert "from hambench.service.operations import run_stage_job_from_paths" in text
     assert "#SBATCH --mem=" not in text
     assert "#SBATCH --time=" not in text
+
+
+def test_stage_job_missing_slurm_state_eventually_fails(tmp_path: Path, monkeypatch) -> None:
+    state_dir = tmp_path / "stage_state"
+    jobs_dir = state_dir / "jobs"
+    missing_dir = jobs_dir / "job-missing"
+    missing_dir.mkdir(parents=True, exist_ok=True)
+
+    record = {
+        "job_id": "job-missing",
+        "job_type": "postprocess",
+        "state": "running",
+        "created_at": "2026-03-13T09:00:00",
+        "updated_at": "2026-03-13T09:00:00",
+        "started_at": "2026-03-13T09:00:00",
+        "job_dir": str(missing_dir),
+        "spec_path": str(missing_dir / "spec.json"),
+        "request_path": str(missing_dir / "request.json"),
+        "result_path": str(missing_dir / "result.json"),
+        "slurm_job_id": "12345",
+        "slurm_state": "RUNNING",
+    }
+    (missing_dir / "job.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    monkeypatch.setattr(jobs_mod, "query_slurm_states", lambda job_ids: {})
+
+    manager = StageJobManager(state_dir=state_dir, base_dir=tmp_path)
+    payload = manager.get_job("job-missing")
+
+    assert payload["state"] == "failed"
+    assert payload["error"] == jobs_mod.MISSING_SLURM_STATE_ERROR
+    assert payload["finished_at"] is not None
+
+
+def test_stage_job_missing_slurm_state_respects_grace_period(tmp_path: Path, monkeypatch) -> None:
+    state_dir = tmp_path / "stage_state"
+    jobs_dir = state_dir / "jobs"
+    missing_dir = jobs_dir / "job-recent"
+    missing_dir.mkdir(parents=True, exist_ok=True)
+
+    record = {
+        "job_id": "job-recent",
+        "job_type": "infer",
+        "state": "submitted",
+        "created_at": "2099-03-13T09:00:00",
+        "updated_at": "2099-03-13T09:00:00",
+        "job_dir": str(missing_dir),
+        "spec_path": str(missing_dir / "spec.json"),
+        "request_path": str(missing_dir / "request.json"),
+        "result_path": str(missing_dir / "result.json"),
+        "slurm_job_id": "67890",
+        "slurm_state": "PENDING",
+    }
+    (missing_dir / "job.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    monkeypatch.setattr(jobs_mod, "query_slurm_states", lambda job_ids: {})
+
+    manager = StageJobManager(state_dir=state_dir, base_dir=tmp_path)
+    payload = manager.get_job("job-recent")
+
+    assert payload["state"] == "submitted"
+    assert payload["error"] is None

@@ -10,7 +10,9 @@ LastEditTime: 2023-12-18 16:13:22
 import json
 import numpy as np
 import os
+import subprocess
 import sys
+import tempfile
 from torch_geometric.data import Data
 import torch
 from pymatgen.core.periodic_table import Element
@@ -41,6 +43,80 @@ def _default_read_openmx_path() -> str:
     if not read_openmx_path.exists():
         read_openmx_path = parent_dir.parent / "bin" / "read_openmx"
     return str(read_openmx_path.resolve())
+
+
+def _strip_optional_hs_blocks(text: str, *, keys: tuple[str, ...] = ("Mon", "Moff")) -> str:
+    filtered: list[str] = []
+    prefixes = tuple(f'"{key}":' for key in keys)
+    for line in text.splitlines():
+        if line.startswith(prefixes):
+            continue
+        filtered.append(line)
+    return "\n".join(filtered)
+
+
+def _load_hs_json(path: str | Path) -> dict:
+    hs_path = Path(path)
+    text = hs_path.read_text(encoding="utf-8", errors="ignore")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        sanitized = _strip_optional_hs_blocks(text)
+        if sanitized == text:
+            raise ValueError(f"{hs_path} cannot be decoded as JSON") from exc
+        logging.warning(
+            "failed to decode %s; retrying after dropping optional Mon/Moff blocks",
+            hs_path,
+        )
+        try:
+            payload = json.loads(sanitized)
+        except json.JSONDecodeError as retry_exc:
+            raise ValueError(f"{hs_path} cannot be decoded as JSON, even after dropping Mon/Moff") from retry_exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"{hs_path} did not decode to a mapping")
+    return payload
+
+
+def _read_openmx_hs_json(*, scf_path: str | Path, scfout_path: str | Path, read_openmx_path: str) -> dict:
+    scfout = Path(scfout_path).expanduser().resolve()
+    with tempfile.TemporaryDirectory(prefix="hambench_read_openmx_") as tmpdir:
+        tmpdir_path = Path(tmpdir).resolve()
+        hs_path = tmpdir_path / "HS.json"
+        proc = subprocess.run(
+            [str(read_openmx_path), str(scfout)],
+            cwd=str(tmpdir_path),
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise ValueError(
+                f"{scfout} read_openmx failed with exit code {proc.returncode}.\n"
+                f"stdout:\n{proc.stdout[-2000:]}\n"
+                f"stderr:\n{proc.stderr[-2000:]}"
+            )
+        if not hs_path.exists():
+            raise ValueError(f"{scfout} Hs is not found!")
+        return _load_hs_json(hs_path)
+
+
+def _require_same_hs_topology(reference: dict, candidate: dict, *, reference_name: str, candidate_name: str) -> None:
+    for key in ("edge_index", "inv_edge_idx", "cell_shift"):
+        ref_value = np.asarray(reference.get(key))
+        cand_value = np.asarray(candidate.get(key))
+        if ref_value.shape != cand_value.shape or not np.array_equal(ref_value, cand_value):
+            raise ValueError(
+                f"{candidate_name} topology does not match {reference_name}: "
+                f"{key} differs ({cand_value.shape} vs {ref_value.shape})"
+            )
+
+    for key in ("pos", "nbr_shift"):
+        ref_value = np.asarray(reference.get(key), dtype=float)
+        cand_value = np.asarray(candidate.get(key), dtype=float)
+        if ref_value.shape != cand_value.shape or not np.allclose(ref_value, cand_value, rtol=1.0e-7, atol=1.0e-7):
+            raise ValueError(
+                f"{candidate_name} topology does not match {reference_name}: "
+                f"{key} differs ({cand_value.shape} vs {ref_value.shape})"
+            )
 
 
 def graph_data_gen(input):
@@ -97,13 +173,18 @@ def graph_data_gen(input):
     if std_file_name is not None: 
         logging.debug(f"triggered to read std file: {std_file_name}")  
         f_std = os.path.join(scf_path, std_file_name) 
-        try:
-            with open(f_std, 'r') as f:
-                content = f.read()
-                Enpy = float(pattern_eng.findall((content).strip())[0][-1])
-                max_SCF = int(pattern_md.findall((content).strip())[-1][-1])
-        except:
-            raise(ValueError(f"Failed to read energy from {f_std}. "))
+        if os.path.exists(f_std):
+            try:
+                with open(f_std, 'r') as f:
+                    content = f.read()
+                    Enpy = float(pattern_eng.findall((content).strip())[0][-1])
+                    max_SCF = int(pattern_md.findall((content).strip())[-1][-1])
+            except:
+                raise(ValueError(f"Failed to read energy from {f_std}. "))
+        else:
+            logging.debug(f"std file missing; continue without energy metadata: {f_std}")
+            Enpy = 0.0
+            max_SCF = 1
     else:
         Enpy = 0.0
         max_SCF = 1    
@@ -130,116 +211,116 @@ def graph_data_gen(input):
         raise(ValueError(f"Failed to read crystal parameters from {f_dat}. "))
     
     if soc_switch:
-        os.system("cd " + scf_path)
         # read hopping parameters
-        os.system(read_openmx_path + " " + f_sc)
-        if not os.path.exists(os.path.join(scf_path, "HS.json")):
-            raise(ValueError(f'{f_sc} Hs is not found!'))
-        
-        with open(os.path.join(scf_path, "HS.json"),'r') as load_f:
-            #TODO:对soc分支增加r_mat的处理
-            try:
-                load_dict = json.load(load_f)
-            except:
-                raise(ValueError(f'{f_sc} Hs is not read successfully!'))
-            pos = np.array(load_dict['pos'])
-            edge_index = np.array(load_dict['edge_index'])
-            inv_edge_idx = np.array(load_dict['inv_edge_idx'])
-            #
-            Hon = load_dict['Hon']
-            Hoff = load_dict['Hoff']
-            iHon = load_dict['iHon']
-            iHoff = load_dict['iHoff']
-            Son = load_dict['Son']
-            Soff = load_dict['Soff']
-            nbr_shift = np.array(load_dict['nbr_shift'])
-            cell_shift = np.array(load_dict['cell_shift'])
+        #TODO:对soc分支增加r_mat的处理
+        try:
+            scf_load_dict = _read_openmx_hs_json(
+                scf_path=scf_path,
+                scfout_path=f_sc,
+                read_openmx_path=read_openmx_path,
+            )
+        except Exception as exc:
+            raise(ValueError(f'{f_sc} Hs is not read successfully!')) from exc
+        pos = np.array(scf_load_dict['pos'])
+        edge_index = np.array(scf_load_dict['edge_index'])
+        inv_edge_idx = np.array(scf_load_dict['inv_edge_idx'])
+        #
+        Hon = scf_load_dict['Hon']
+        Hoff = scf_load_dict['Hoff']
+        iHon = scf_load_dict['iHon']
+        iHoff = scf_load_dict['iHoff']
+        nbr_shift = np.array(scf_load_dict['nbr_shift'])
+        cell_shift = np.array(scf_load_dict['cell_shift'])
 
-            if len(inv_edge_idx) != len(edge_index[0]):
-                print('Wrong info: len(inv_edge_idx) != len(edge_index[0]) !')
-                quit()
+        if len(inv_edge_idx) != len(edge_index[0]):
+            print('Wrong info: len(inv_edge_idx) != len(edge_index[0]) !')
+            quit()
 
-            # Initialize Hks and iHks 
-            num_sub_matrix = pos.shape[0] + edge_index.shape[1]
-            Hks = np.zeros((num_sub_matrix, 4, nao_max**2))   
-            iHks = np.zeros((num_sub_matrix, 3, nao_max**2))
-            S = np.zeros((num_sub_matrix, nao_max**2))
+        # Initialize Hks and iHks 
+        num_sub_matrix = pos.shape[0] + edge_index.shape[1]
+        Hks = np.zeros((num_sub_matrix, 4, nao_max**2))   
+        iHks = np.zeros((num_sub_matrix, 3, nao_max**2))
+        S = np.zeros((num_sub_matrix, nao_max**2))
 
-            # on-site
-            for iatm in range(len(z)):
-                mask = np.zeros((nao_max, nao_max), dtype=int)
-                src = z[iatm]
-                mask[basis_def[src][:,None], basis_def[src][None,:]] = 1
-                mask = (mask > 0).reshape(-1)
-                S[iatm][mask] = np.array(Son[iatm])
-                for i in range(4):
-                    Hks[iatm, i][mask] = np.array(Hon[i][iatm]) 
-                for i in range(3):
-                    iHks[iatm, i][mask] = np.array(iHon[i][iatm])    
+        # on-site
+        for iatm in range(len(z)):
+            mask = np.zeros((nao_max, nao_max), dtype=int)
+            src = z[iatm]
+            mask[basis_def[src][:,None], basis_def[src][None,:]] = 1
+            mask = (mask > 0).reshape(-1)
+            for i in range(4):
+                Hks[iatm, i][mask] = np.array(Hon[i][iatm]) 
+            for i in range(3):
+                iHks[iatm, i][mask] = np.array(iHon[i][iatm])    
 
-            # off-site
-            for iedge in range(len(edge_index[0])):
-                mask = np.zeros((nao_max, nao_max), dtype=int)
-                src, tar = z[edge_index[0, iedge]], z[edge_index[1, iedge]]
-                mask[basis_def[src][:,None], basis_def[tar][None,:]] = 1
-                mask = (mask > 0).reshape(-1)
-                S[len(z)+iedge][mask] = np.array(Soff[iedge])
-                for i in range(4):
-                    Hks[iedge + len(z), i][mask] = np.array(Hoff[i][iedge]) 
-                for i in range(3):
-                    iHks[iedge + len(z), i][mask] = np.array(iHoff[i][iedge])
-            #
-            hamiltonian_real = np.zeros((num_sub_matrix, 2*nao_max, 2*nao_max)) 
-            hamiltonian_real[:,:nao_max,:nao_max] = Hks[:,0,:].reshape(-1, nao_max, nao_max)
-            hamiltonian_real[:,:nao_max, nao_max:] = Hks[:,2,:].reshape(-1,nao_max, nao_max)
-            hamiltonian_real[:,nao_max:,:nao_max] = Hks[:,2,:].reshape(-1,nao_max, nao_max)
-            hamiltonian_real[:,nao_max:,nao_max:] = Hks[:,1,:].reshape(-1,nao_max, nao_max)
-            hamiltonian_real = hamiltonian_real.reshape(-1, (2*nao_max)**2)
+        # off-site
+        for iedge in range(len(edge_index[0])):
+            mask = np.zeros((nao_max, nao_max), dtype=int)
+            src, tar = z[edge_index[0, iedge]], z[edge_index[1, iedge]]
+            mask[basis_def[src][:,None], basis_def[tar][None,:]] = 1
+            mask = (mask > 0).reshape(-1)
+            for i in range(4):
+                Hks[iedge + len(z), i][mask] = np.array(Hoff[i][iedge]) 
+            for i in range(3):
+                iHks[iedge + len(z), i][mask] = np.array(iHoff[i][iedge])
+        #
+        hamiltonian_real = np.zeros((num_sub_matrix, 2*nao_max, 2*nao_max)) 
+        hamiltonian_real[:,:nao_max,:nao_max] = Hks[:,0,:].reshape(-1, nao_max, nao_max)
+        hamiltonian_real[:,:nao_max, nao_max:] = Hks[:,2,:].reshape(-1,nao_max, nao_max)
+        hamiltonian_real[:,nao_max:,:nao_max] = Hks[:,2,:].reshape(-1,nao_max, nao_max)
+        hamiltonian_real[:,nao_max:,nao_max:] = Hks[:,1,:].reshape(-1,nao_max, nao_max)
+        hamiltonian_real = hamiltonian_real.reshape(-1, (2*nao_max)**2)
 
-            hamiltonian_imag = np.zeros((num_sub_matrix, 2*nao_max, 2*nao_max)) 
-            hamiltonian_imag[:,:nao_max,:nao_max] = iHks[:,0,:].reshape(-1, nao_max, nao_max)
-            hamiltonian_imag[:,:nao_max, nao_max:] = (Hks[:,3,:] + iHks[:,2,:]).reshape(-1, nao_max, nao_max)
-            hamiltonian_imag[:,nao_max:,:nao_max] = -(Hks[:,3,:] + iHks[:,2,:]).reshape(-1, nao_max, nao_max)
-            hamiltonian_imag[:,nao_max:,nao_max:] = iHks[:,1,:].reshape(-1, nao_max, nao_max)
-            hamiltonian_imag = hamiltonian_imag.reshape(-1, (2*nao_max)**2)
-        os.system("rm HS.json")
+        hamiltonian_imag = np.zeros((num_sub_matrix, 2*nao_max, 2*nao_max)) 
+        hamiltonian_imag[:,:nao_max,:nao_max] = iHks[:,0,:].reshape(-1, nao_max, nao_max)
+        hamiltonian_imag[:,:nao_max, nao_max:] = (Hks[:,3,:] + iHks[:,2,:]).reshape(-1, nao_max, nao_max)
+        hamiltonian_imag[:,nao_max:,:nao_max] = -(Hks[:,3,:] + iHks[:,2,:]).reshape(-1, nao_max, nao_max)
+        hamiltonian_imag[:,nao_max:,nao_max:] = iHks[:,1,:].reshape(-1, nao_max, nao_max)
+        hamiltonian_imag = hamiltonian_imag.reshape(-1, (2*nao_max)**2)
 
         # read H0
-        os.system(read_openmx_path + " " + f_H0)
-        if not os.path.exists(os.path.join(scf_path, "HS.json")):
-            raise(ValueError(f'{f_H0} is not found!'))
-        
-        with open(os.path.join(scf_path, "HS.json"),'r') as load_f:
-            try:
-                load_dict = json.load(load_f)
-                logging.debug(f'{f_H0} is read successfully!')
-            except:
-                raise(ValueError(f'{f_H0} is not read successfully!'))
-            #
-            Hon0 = load_dict['Hon']
-            Hoff0 = load_dict['Hoff']
-            iHon0 = load_dict['iHon']
-            iHoff0 = load_dict['iHoff']
-            Lon = load_dict['Lon']
-            Loff = load_dict['Loff']
+        try:
+            h0_load_dict = _read_openmx_hs_json(
+                scf_path=scf_path,
+                scfout_path=f_H0,
+                read_openmx_path=read_openmx_path,
+            )
+            logging.debug(f'{f_H0} is read successfully!')
+        except Exception as exc:
+            raise(ValueError(f'{f_H0} is not read successfully!')) from exc
+        _require_same_hs_topology(
+            scf_load_dict,
+            h0_load_dict,
+            reference_name=f_sc,
+            candidate_name=f_H0,
+        )
+        #
+        Son = h0_load_dict['Son']
+        Soff = h0_load_dict['Soff']
+        Hon0 = h0_load_dict['Hon']
+        Hoff0 = h0_load_dict['Hoff']
+        iHon0 = h0_load_dict['iHon']
+        iHoff0 = h0_load_dict['iHoff']
+        Lon = h0_load_dict['Lon']
+        Loff = h0_load_dict['Loff']
 
-            # initialize Hks0 and iHks0
-            num_sub_matrix = pos.shape[0] + edge_index.shape[1]
-            Hks0 = np.zeros((num_sub_matrix, 4, nao_max**2))   
-            iHks0 = np.zeros((num_sub_matrix, 3, nao_max**2))
-            L = np.zeros((num_sub_matrix, nao_max**2, 3))
+        # initialize Hks0 and iHks0
+        num_sub_matrix = pos.shape[0] + edge_index.shape[1]
+        Hks0 = np.zeros((num_sub_matrix, 4, nao_max**2))   
+        iHks0 = np.zeros((num_sub_matrix, 3, nao_max**2))
+        L = np.zeros((num_sub_matrix, nao_max**2, 3))
 
-            # on-site
-            for iatm in range(len(z)):
-                mask = np.zeros((nao_max, nao_max), dtype=int)
-                src = z[iatm]
-                mask[basis_def[src][:,None], basis_def[src][None,:]] = 1
-                mask = (mask > 0).reshape(-1)
-                L[iatm][mask] = np.array(Lon[iatm])
-                for i in range(4):
-                    Hks0[iatm, i][mask] = np.array(Hon0[i][iatm]) 
-                for i in range(3):
-                    iHks0[iatm, i][mask] = np.array(iHon0[i][iatm])    
+        # on-site
+        for iatm in range(len(z)):
+            mask = np.zeros((nao_max, nao_max), dtype=int)
+            src = z[iatm]
+            mask[basis_def[src][:,None], basis_def[src][None,:]] = 1
+            mask = (mask > 0).reshape(-1)
+            L[iatm][mask] = np.array(Lon[iatm])
+            for i in range(4):
+                Hks0[iatm, i][mask] = np.array(Hon0[i][iatm]) 
+            for i in range(3):
+                iHks0[iatm, i][mask] = np.array(iHon0[i][iatm])
 
             # off-site
             for iedge in range(len(edge_index[0])):
@@ -266,7 +347,20 @@ def graph_data_gen(input):
             hamiltonian_imag0[:,nao_max:,:nao_max] = -(Hks0[:,3,:] + iHks0[:,2,:]).reshape(-1, nao_max, nao_max)
             hamiltonian_imag0[:,nao_max:,nao_max:] = iHks0[:,1,:].reshape(-1, nao_max, nao_max)
             hamiltonian_imag0 = hamiltonian_imag0.reshape(-1, (2*nao_max)**2)
-        os.system("rm HS.json")
+
+        for iatm in range(len(z)):
+            mask = np.zeros((nao_max, nao_max), dtype=int)
+            src = z[iatm]
+            mask[basis_def[src][:,None], basis_def[src][None,:]] = 1
+            mask = (mask > 0).reshape(-1)
+            S[iatm][mask] = np.array(Son[iatm])
+
+        for iedge in range(len(edge_index[0])):
+            mask = np.zeros((nao_max, nao_max), dtype=int)
+            src, tar = z[edge_index[0, iedge]], z[edge_index[1, iedge]]
+            mask[basis_def[src][:,None], basis_def[tar][None,:]] = 1
+            mask = (mask > 0).reshape(-1)
+            S[len(z)+iedge][mask] = np.array(Soff[iedge])
 
         graphs[0] = Data( z=torch.LongTensor(z),
                             cell = torch.Tensor(latt[None,:,:]),
@@ -291,199 +385,152 @@ def graph_data_gen(input):
                             Lon = torch.FloatTensor(L[:pos.shape[0],:,:]),
                             Loff = torch.FloatTensor(L[pos.shape[0]:,:,:]),
                             doping_charge = torch.FloatTensor([doping_charge]))
-    else:            
+    else:
         # read hopping parameters
         logging.debug(os.path.exists(f_sc))
-        os.chdir(scf_path)
-        logging.debug(os.getcwd())
-        run_state=os.system(read_openmx_path + " " + f_sc)
-        logging.debug(f"run {read_openmx_path} {f_sc}, run_state: {run_state}")
-        if not os.path.exists(os.path.join(scf_path, "HS.json")):
-            raise(ValueError(f'{f_sc} Hs is not found!'))
-        
-        with open(os.path.join(scf_path, "HS.json"),'r') as load_f:
-            try:
-                load_dict = json.load(load_f)
-            except:
-                raise(ValueError(f'{f_sc} Hs is not read successfully!'))
-            pos = np.array(load_dict['pos'])
-            edge_index = np.array(load_dict['edge_index'])
-            inv_edge_idx = np.array(load_dict['inv_edge_idx'])
-            #
-            Hon = load_dict['Hon'][0]
-            Hoff = load_dict['Hoff'][0]
-            Son = load_dict['Son']
-            Soff = load_dict['Soff']
-            nbr_shift = np.array(load_dict['nbr_shift'])
-            cell_shift = np.array(load_dict['cell_shift'])
-            
-            # Find inverse edge_index
-            if len(inv_edge_idx) != len(edge_index[0]):
-                print('Wrong info: len(inv_edge_idx) != len(edge_index[0]) !')
-                sys.exit()
-    
-            #
-            num_sub_matrix = pos.shape[0] + edge_index.shape[1]
-            H = np.zeros((num_sub_matrix, nao_max**2))
-            S = np.zeros((num_sub_matrix, nao_max**2))
+        try:
+            scf_load_dict = _read_openmx_hs_json(
+                scf_path=scf_path,
+                scfout_path=f_sc,
+                read_openmx_path=read_openmx_path,
+            )
+        except Exception as exc:
+            raise(ValueError(f'{f_sc} Hs is not read successfully!')) from exc
 
-            
-            for i, (sub_maxtrix_H, sub_maxtrix_S) in enumerate(zip(Hon, Son)):
-                mask = np.zeros((nao_max, nao_max), dtype=int)
-                src = z[i]
-                mask[basis_def[src][:,None], basis_def[src][None,:]] = 1
-                mask = (mask > 0).reshape(-1)
-                H[i][mask] = np.array(sub_maxtrix_H)
-                S[i][mask] = np.array(sub_maxtrix_S)
-            
-            num = 0
-            for i, (sub_maxtrix_H, sub_maxtrix_S) in enumerate(zip(Hoff, Soff)):
-                mask = np.zeros((nao_max, nao_max), dtype=int)
-                src, tar = z[edge_index[0,num]], z[edge_index[1,num]]
-                mask[basis_def[src][:,None], basis_def[tar][None,:]] = 1
-                mask = (mask > 0).reshape(-1)
-                H[num + len(z)][mask] = np.array(sub_maxtrix_H)
-                S[num + len(z)][mask] = np.array(sub_maxtrix_S)
+        pos = np.array(scf_load_dict['pos'])
+        edge_index = np.array(scf_load_dict['edge_index'])
+        inv_edge_idx = np.array(scf_load_dict['inv_edge_idx'])
+        Hon = scf_load_dict['Hon'][0]
+        Hoff = scf_load_dict['Hoff'][0]
+        nbr_shift = np.array(scf_load_dict['nbr_shift'])
+        cell_shift = np.array(scf_load_dict['cell_shift'])
 
+        if len(inv_edge_idx) != len(edge_index[0]):
+            print('Wrong info: len(inv_edge_idx) != len(edge_index[0]) !')
+            sys.exit()
 
-                # ####调试#####
-                # src, tar = edge_index[0,num], edge_index[1,num]
-                # shift = cell_shift[num]
-                
-                # # 将 sub_maxtrix_H 恢复成一个方块矩阵来计算迹
-                # # 注意: 这里的 sub_maxtrix_H 是一个压平的一维数组
-                # # 您需要根据 src 和 tar 的轨道数来确定矩阵的维度 (n_orb_src, n_orb_tar)
-                # src_z, tar_z = z[src], z[tar]
-                # n_orb_src = len(basis_def[src_z])
-                # n_orb_tar = len(basis_def[tar_z])
-                
-                # # 创建一个临时矩阵来计算迹
-                # temp_mat = np.zeros((nao_max, nao_max))
-                # mask = np.zeros((nao_max, nao_max), dtype=int)
-                # mask[basis_def[src_z][:,None], basis_def[tar_z][None,:]] = 1
-                # mask = (mask > 0).reshape(-1)
-                # temp_mat.flat[mask] = np.array(sub_maxtrix_H)
-                
-                # # 提取我们关心的块
-                # H_block = temp_mat[np.ix_(basis_def[src_z], basis_def[tar_z])]
+        num_sub_matrix = pos.shape[0] + edge_index.shape[1]
+        H = np.zeros((num_sub_matrix, nao_max**2))
+        S = np.zeros((num_sub_matrix, nao_max**2))
 
-                # # 打印每个异位矩阵的迹
-                # print(f"Edge {num}: {src}->{tar} with shift {shift}, Trace = {np.trace(H_block)}")
-                # #####
+        for i, sub_maxtrix_H in enumerate(Hon):
+            mask = np.zeros((nao_max, nao_max), dtype=int)
+            src = z[i]
+            mask[basis_def[src][:,None], basis_def[src][None,:]] = 1
+            mask = (mask > 0).reshape(-1)
+            H[i][mask] = np.array(sub_maxtrix_H)
 
-                num = num + 1
-                # logging.debug(f"filling off-site {num}/{len(edge_index[0])}")
-        os.system("rm HS.json")
-        
+        num = 0
+        for sub_maxtrix_H in Hoff:
+            mask = np.zeros((nao_max, nao_max), dtype=int)
+            src, tar = z[edge_index[0, num]], z[edge_index[1, num]]
+            mask[basis_def[src][:,None], basis_def[tar][None,:]] = 1
+            mask = (mask > 0).reshape(-1)
+            H[num + len(z)][mask] = np.array(sub_maxtrix_H)
+            num = num + 1
+
         # read H0
-        os.system(read_openmx_path + " " + f_H0)
-        if not os.path.exists(os.path.join(scf_path, "HS.json")):
-            raise(ValueError(f'{f_H0} is not found!'))
-        
-        with open(os.path.join(scf_path, "HS.json"),'r') as load_f:
-            try:
-                load_dict = json.load(load_f)
-            except:
-                raise(ValueError(f'{f_H0} is not read successfully!'))
-            Hon0 = load_dict['Hon'][0]
-            Hoff0 = load_dict['Hoff'][0]
-    
-            #
-            num_sub_matrix = pos.shape[0] + edge_index.shape[1]
-            H0 = np.zeros((num_sub_matrix, nao_max**2))
-            
-            for i, sub_maxtrix_H in enumerate(Hon0):
+        try:
+            h0_load_dict = _read_openmx_hs_json(
+                scf_path=scf_path,
+                scfout_path=f_H0,
+                read_openmx_path=read_openmx_path,
+            )
+        except Exception as exc:
+            raise(ValueError(f'{f_H0} is not read successfully!')) from exc
+        _require_same_hs_topology(
+            scf_load_dict,
+            h0_load_dict,
+            reference_name=f_sc,
+            candidate_name=f_H0,
+        )
+
+        Son = h0_load_dict['Son']
+        Soff = h0_load_dict['Soff']
+        Hon0 = h0_load_dict['Hon'][0]
+        Hoff0 = h0_load_dict['Hoff'][0]
+
+        num_sub_matrix = pos.shape[0] + edge_index.shape[1]
+        H0 = np.zeros((num_sub_matrix, nao_max**2))
+
+        for i, sub_maxtrix_H in enumerate(Hon0):
+            mask = np.zeros((nao_max, nao_max), dtype=int)
+            src = z[i]
+            mask[basis_def[src][:,None], basis_def[src][None,:]] = 1
+            mask = (mask > 0).reshape(-1)
+            H0[i][mask] = np.array(sub_maxtrix_H)
+
+        num = 0
+        for sub_maxtrix_H in Hoff0:
+            mask = np.zeros((nao_max, nao_max), dtype=int)
+            src, tar = z[edge_index[0, num]], z[edge_index[1, num]]
+            mask[basis_def[src][:,None], basis_def[tar][None,:]] = 1
+            mask = (mask > 0).reshape(-1)
+            H0[num + len(z)][mask] = np.array(sub_maxtrix_H)
+            num = num + 1
+
+        for i, sub_maxtrix_S in enumerate(Son):
+            mask = np.zeros((nao_max, nao_max), dtype=int)
+            src = z[i]
+            mask[basis_def[src][:,None], basis_def[src][None,:]] = 1
+            mask = (mask > 0).reshape(-1)
+            S[i][mask] = np.array(sub_maxtrix_S)
+
+        num = 0
+        for sub_maxtrix_S in Soff:
+            mask = np.zeros((nao_max, nao_max), dtype=int)
+            src, tar = z[edge_index[0, num]], z[edge_index[1, num]]
+            mask[basis_def[src][:,None], basis_def[tar][None,:]] = 1
+            mask = (mask > 0).reshape(-1)
+            S[num + len(z)][mask] = np.array(sub_maxtrix_S)
+            num = num + 1
+
+        if r_mat:
+            if 'Pon' not in h0_load_dict or 'Poff' not in h0_load_dict:
+                raise ValueError("r_mat is True, but 'Pon' or 'Poff' not found in HS.json!")
+            Ron = h0_load_dict['Pon']
+            Roff = h0_load_dict['Poff']
+            R = np.zeros((3, num_sub_matrix, nao_max**2))
+
+            for i, sub_maxtrix_H in enumerate(Hon):
                 mask = np.zeros((nao_max, nao_max), dtype=int)
                 src = z[i]
                 mask[basis_def[src][:,None], basis_def[src][None,:]] = 1
                 mask = (mask > 0).reshape(-1)
-                H0[i][mask] = np.array(sub_maxtrix_H)
-            
+                ron_i = np.array(Ron[i])
+                R[0, i, mask] = ron_i[:, 0]
+                R[1, i, mask] = ron_i[:, 1]
+                R[2, i, mask] = ron_i[:, 2]
+
             num = 0
-            for i, sub_maxtrix_H in enumerate(Hoff0):
+            for sub_maxtrix_H in Hoff:
                 mask = np.zeros((nao_max, nao_max), dtype=int)
-                src, tar = z[edge_index[0,num]], z[edge_index[1,num]]
+                src, tar = z[edge_index[0, num]], z[edge_index[1, num]]
                 mask[basis_def[src][:,None], basis_def[tar][None,:]] = 1
                 mask = (mask > 0).reshape(-1)
-                H0[num + len(z)][mask] = np.array(sub_maxtrix_H)
+                roff_i = np.array(Roff[num])
+                R[0, num + len(z), mask] = roff_i[:, 0]
+                R[1, num + len(z), mask] = roff_i[:, 1]
+                R[2, num + len(z), mask] = roff_i[:, 2]
                 num = num + 1
 
-            pos = np.array(load_dict['pos'])
-            edge_index = np.array(load_dict['edge_index'])
-            inv_edge_idx = np.array(load_dict['inv_edge_idx'])
-            #
-            Hon = load_dict['Hon'][0]
-            Hoff = load_dict['Hoff'][0]
-            Son = load_dict['Son']
-            Soff = load_dict['Soff']
-            nbr_shift = np.array(load_dict['nbr_shift'])
-            cell_shift = np.array(load_dict['cell_shift'])
-            
-            # Find inverse edge_index
-            if len(inv_edge_idx) != len(edge_index[0]):
-                print('Wrong info: len(inv_edge_idx) != len(edge_index[0]) !')
-                sys.exit()
-            
-            if r_mat:
-                if 'Pon' not in load_dict or 'Poff' not in load_dict:
-                    raise ValueError("r_mat is True, but 'Pon' or 'Poff' not found in HS.json!")
-                Ron = load_dict['Pon'] # Pon 是一个列表 [Rx_on, Ry_on, Rz_on]
-                Roff = load_dict['Poff'] # Poff 是一个列表 [Rx_off, Ry_off, Rz_off]
+            for iatm in range(len(z)):
+                center_atom_pos = pos[iatm]
+                S_on_block = S[iatm, :]
+                R[0, iatm, :] += center_atom_pos[0] * S_on_block
+                R[1, iatm, :] += center_atom_pos[1] * S_on_block
+                R[2, iatm, :] += center_atom_pos[2] * S_on_block
 
-            #
-            num_sub_matrix = pos.shape[0] + edge_index.shape[1]
-            if r_mat:
-                R = np.zeros((3, num_sub_matrix, nao_max**2))
-            
-            for i, (sub_maxtrix_H, sub_maxtrix_S) in enumerate(zip(Hon, Son)):
-                mask = np.zeros((nao_max, nao_max), dtype=int)
-                src = z[i]
-                mask[basis_def[src][:,None], basis_def[src][None,:]] = 1
-                mask = (mask > 0).reshape(-1)
-                if r_mat:
-                    # 新格式处理：Pon[i] 包含所有轨道对的 [x,y,z] 坐标
-                    ron_i = np.array(Ron[i])  # 形状: [num_orbital_pairs, 3]
-                    R[0, i, mask] = ron_i[:, 0]  # 填充 Rx
-                    R[1, i, mask] = ron_i[:, 1]  # 填充 Ry
-                    R[2, i, mask] = ron_i[:, 2]  # 填充 Rz
-            
-            num = 0
-            for i, (sub_maxtrix_H, sub_maxtrix_S) in enumerate(zip(Hoff, Soff)):
-                mask = np.zeros((nao_max, nao_max), dtype=int)
-                src, tar = z[edge_index[0,num]], z[edge_index[1,num]]
-                mask[basis_def[src][:,None], basis_def[tar][None,:]] = 1
-                mask = (mask > 0).reshape(-1)
-                            # <--- 新增：填充 off-site 的 R 矩阵
-                if r_mat:
-                    # Poff[i] 包含所有轨道对的 [x,y,z] 坐标
-                    roff_i = np.array(Roff[i])  # 形状: [num_orbital_pairs, 3]
-                    R[0, num + len(z), mask] = roff_i[:, 0]  # 填充 Rx
-                    R[1, num + len(z), mask] = roff_i[:, 1]  # 填充 Ry
-                    R[2, num + len(z), mask] = roff_i[:, 2]  # 填充 Rz
-                num = num + 1
-            if r_mat:
-                            # 在位项修正
-                for iatm in range(len(z)):
-                    center_atom_pos = pos[iatm] # τ_center
-                    S_on_block = S[iatm, :]     # S(R=0) for this atom
-                    
-                    R[0, iatm, :] += center_atom_pos[0] * S_on_block
-                    R[1, iatm, :] += center_atom_pos[1] * S_on_block
-                    R[2, iatm, :] += center_atom_pos[2] * S_on_block
-                    
-                # 异位项修正
-                # 在OpenMX的定义中，中心原子是 edge 的源头 (source atom)
-                for iedge in range(edge_index.shape[1]):
-                    src_atom = edge_index[0, iedge]
-                    center_atom_pos = pos[src_atom] # τ_center
-                    
-                    matrix_idx = len(z) + iedge
-                    S_off_block = S[matrix_idx, :] # S(R) for this edge
-                    
-                    R[0, matrix_idx, :] += center_atom_pos[0] * S_off_block
-                    R[1, matrix_idx, :] += center_atom_pos[1] * S_off_block
-                    R[2, matrix_idx, :] += center_atom_pos[2] * S_off_block
-            os.system("rm HS.json")
+            for iedge in range(edge_index.shape[1]):
+                src_atom = edge_index[0, iedge]
+                center_atom_pos = pos[src_atom]
+                matrix_idx = len(z) + iedge
+                S_off_block = S[matrix_idx, :]
+                R[0, matrix_idx, :] += center_atom_pos[0] * S_off_block
+                R[1, matrix_idx, :] += center_atom_pos[1] * S_off_block
+                R[2, matrix_idx, :] += center_atom_pos[2] * S_off_block
+        else:
+            R = None
 
         # R_fake = torch.FloatTensor(S.unsqueeze(0).repeat(3, 1, 1))
 

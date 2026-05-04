@@ -42,6 +42,7 @@ def test_prepare_submit_payload_resolves_whitelist_fields(tmp_path: Path) -> Non
         "structures": str((tmp_path / "POSCAR").resolve()),
         "model": str((tmp_path / "model.hamnet.pt").resolve()),
         "out": str((tmp_path / "out").resolve()),
+        "input_source": "structure",
         "supercell": [1, 1, 1],
         "molecular_dynamics": False,
     }
@@ -64,6 +65,7 @@ def test_prepare_submit_payload_parses_optional_fields(tmp_path: Path) -> None:
 
     assert payload["openmx_scf_max_iter"] == 12
     assert payload["openmx_ncpus"] == 8
+    assert payload["input_source"] == "structure"
     assert payload["supercell"] == [2, 3, 4]
     assert payload["molecular_dynamics"] is True
 
@@ -116,7 +118,6 @@ def test_prepare_submit_payload_rejects_non_hamnet_model_artifacts(tmp_path: Pat
         ("model_path", "model.hamnet.pt"),
         ("out_dir", "out"),
         ("openmx_ifscf", True),
-        ("hamkit_tasks", ["band"]),
         ("log_level", "DEBUG"),
         ("Molecular_Dynamics", True),
     ],
@@ -137,6 +138,42 @@ def test_prepare_submit_payload_rejects_unknown_keys(
             },
             base_dir=tmp_path,
         )
+
+
+def test_prepare_submit_payload_accepts_hamkit_tasks_and_options(tmp_path: Path) -> None:
+    payload = _prepare_submit_payload(
+        {
+            "mode": "predict",
+            "structures": "POSCAR",
+            "model": "model.hamnet.pt",
+            "out": "out",
+            "hamkit_tasks": ["dos", "optical"],
+            "hamkit_task_options": {
+                "pdos": {"de": 0.05},
+                "optical_conductivity": {"occ_band": "auto"},
+            },
+        },
+        base_dir=tmp_path,
+    )
+
+    assert payload["hamkit_tasks"] == ["pdos", "optical_conductivity"]
+    assert payload["hamkit_task_options"]["pdos"]["de"] == 0.05
+    assert payload["hamkit_task_options"]["optical_conductivity"]["occ_band"] == "auto"
+
+
+def test_prepare_submit_payload_accepts_infer_partition(tmp_path: Path) -> None:
+    payload = _prepare_submit_payload(
+        {
+            "mode": "predict",
+            "structures": "POSCAR",
+            "model": "model.hamnet.pt",
+            "out": "out",
+            "infer_partition": "8-4090",
+        },
+        base_dir=tmp_path,
+    )
+
+    assert payload["infer_partition"] == "8-4090"
 
 
 def test_cli_submit_posts_resolved_run_config(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -177,7 +214,7 @@ def test_cli_submit_posts_resolved_run_config(tmp_path: Path, monkeypatch, capsy
 
     assert ret == 0
     assert captured["url"] == "http://127.0.0.1:8010/v1/submit"
-    assert captured["timeout"] == 60.0
+    assert captured["timeout"] == 600.0
     assert captured["json"] is None
     payload = json.loads(captured["data"]["metadata"])
     assert isinstance(payload, dict)
@@ -186,6 +223,7 @@ def test_cli_submit_posts_resolved_run_config(tmp_path: Path, monkeypatch, capsy
         "structures": str(poscar_path.resolve()),
         "model": str(model_path.resolve()),
         "out": str(out_dir.resolve()),
+        "input_source": "structure",
         "supercell": [1, 1, 1],
         "molecular_dynamics": False,
     }
@@ -548,6 +586,7 @@ def test_prepare_submit_payload_resolves_train_fresh_submit(tmp_path: Path) -> N
 
     assert payload["mode"] == "train"
     assert payload["nao_max"] == 14
+    assert payload["input_source"] == "structure"
     assert payload["openmx_scf_max_iter"] == 100
     assert "train_init" not in payload
     assert "openmx_nao_max" not in payload
@@ -581,3 +620,68 @@ def test_prepare_submit_payload_rejects_train_without_positive_scf(tmp_path: Pat
             },
             base_dir=tmp_path,
         )
+
+
+def test_prepare_submit_payload_accepts_openmx_dft_source_without_openmx_options(tmp_path: Path) -> None:
+    payload = _prepare_submit_payload(
+        {
+            "mode": "predict",
+            "structures": "testset",
+            "model": "model.hamnet.pt",
+            "out": "out",
+            "input_source": "openmx_dft",
+        },
+        base_dir=tmp_path,
+    )
+
+    assert payload["input_source"] == "openmx_dft"
+    assert "openmx_scf_max_iter" not in payload
+    assert "openmx_ncpus" not in payload
+    assert "prepare_ntasks" not in payload
+    assert "supercell" not in payload
+    assert "molecular_dynamics" not in payload
+
+
+def test_prepare_submit_payload_accepts_openmx_dft_train_without_scf_iter(tmp_path: Path) -> None:
+    payload = _prepare_submit_payload(
+        {
+            "mode": "train",
+            "structures": "testset",
+            "nao_max": "14",
+            "out": "out",
+            "input_source": "openmx_dft",
+        },
+        base_dir=tmp_path,
+    )
+
+    assert payload["mode"] == "train"
+    assert payload["input_source"] == "openmx_dft"
+    assert payload["nao_max"] == 14
+    assert "openmx_scf_max_iter" not in payload
+
+
+@pytest.mark.parametrize(
+    "extra_key,extra_value",
+    [
+        ("supercell", [1, 1, 1]),
+        ("openmx_scf_max_iter", 1),
+        ("openmx_ncpus", 8),
+        ("prepare_ntasks", 1),
+        ("molecular_dynamics", False),
+    ],
+)
+def test_prepare_submit_payload_rejects_openmx_dft_with_unsupported_options(
+    tmp_path: Path,
+    extra_key: str,
+    extra_value: object,
+) -> None:
+    payload = {
+        "mode": "predict",
+        "structures": "testset",
+        "model": "model.hamnet.pt",
+        "out": "out",
+        "input_source": "openmx_dft",
+        extra_key: extra_value,
+    }
+    with pytest.raises(ValueError, match=f"input_source=openmx_dft does not accept config key\\(s\\): {extra_key}"):
+        _prepare_submit_payload(payload, base_dir=tmp_path)
